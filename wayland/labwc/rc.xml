@@ -197,7 +197,7 @@
 
     <!-- Notifications / status -->
     <!-- Dismiss notification one by one. If tray is empty, show time -->
-    <keybind key="W-grave"><action name="Execute" command="sh -c 'if ls ~/.local/state/omarchy/notifications/*json; then omarchy-shell notifications dismissOne; else omarchy notification time; fi'" /></keybind>
+    <keybind key="W-grave"><action name="Execute" command="sh -c 'if [ &quot;$(jq &quot;isempty(.[])&quot; ~/.local/state/omarchy/notifications/live.json)&quot; = false ]; then omarchy-shell notifications dismissOne; else omarchy notification time; fi'" /></keybind>
     <keybind key="W-S-grave"><action name="Execute" command="omarchy-shell notifications showHistory" /></keybind>
     <keybind key="W-comma"><action name="Execute" command="omarchy-shell notifications invokeLast" /></keybind>
 
