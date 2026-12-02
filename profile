@@ -53,7 +53,8 @@ fi
 
 # Start X11 session on tty1 (autologin via getty@tty1 override, see make xinit)
 if [ -z "$DISPLAY" ] && [ "$(tty)" = /dev/tty1 ] && which startx &>/dev/null; then
-  exec startx
+  # Not exec: if X fails or exits, fall back to a shell instead of a getty crash loop
+  startx || echo "startx failed (exit $?), see ~/.local/share/xorg/Xorg.0.log"
 fi
 
 # attch to tmux session if exists
