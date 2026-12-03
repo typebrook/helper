@@ -76,7 +76,6 @@ alias www='make -f ~/site/www/Makefile'
 alias www.rss='make -f ~/site/www/Makefile rss'
 alias www{.,''}conf='vim ~/site/www/scripts/build.sh'
 alias cdwww='cd ~/site/www'
-cds() { cd ~/site/${*// //}; }
 # }}}
 # UNIX {{{
 
