@@ -399,8 +399,8 @@ gc() { git clone $@; if [ $# = 1 ]; then cd $(basename ${1%.git}); fi }
 gc1() { git clone --depth=1 $1 && cd $(basename $1); }
 alias gls='git log -S'
 cdg() {
-  dir=$(find ~/git -maxdepth 1 -type d -name "*stre*")
-  cd ${dir-~/git}
+  dir=${@:+$(find ~/git -maxdepth 1 -type d -name "*stre*")}
+  cd ${dir:-~/git}
 }
 alias cdgg='cd $(git rev-parse --show-toplevel)'
 alias cdgw='cdgg && cd .github/workflows'
