@@ -300,14 +300,14 @@
 
     <!-- Screenshot Keys -->
     <!-- Hyprland PRINT; the old command here was a typo ("screent") -->
-    <keybind key="Print"><action name="Execute" command="omarchy capture screenshot region" /></keybind>
-    <keybind key="W-S-5"><action name="Execute" command="omarchy-labwc-screenshot-delayed 5" /></keybind>
+    <keybind key="Print"><action name="Execute" command="~/.config/labwc/screenshot region" /></keybind>
+    <keybind key="W-S-5"><action name="Execute" command="~/.config/labwc/screenshot full 5" /></keybind>
     <!-- Region screenshot: saved to $XDG_PICTURES_DIR + clipboard, then a
-         notification whose action (W-A-comma above) opens it in the editor. -->
-    <keybind key="W-s"><action name="Execute" command="omarchy capture screenshot region" /></keybind>
-    <keybind key="W-C-s"><action name="Execute" command="omarchy capture screenshot region" /></keybind>
+         notification. omasnap is Hyprland-only, so these use grim+slurp. -->
+    <keybind key="W-s"><action name="Execute" command="~/.config/labwc/screenshot region" /></keybind>
+    <keybind key="W-C-s"><action name="Execute" command="~/.config/labwc/screenshot region" /></keybind>
     <keybind key="W-S-s"><action name="Execute" command="omarchy-capture-text-translate" /></keybind>
-    <keybind key="A-Print"><action name="Execute" command="screenshot" /></keybind>
+    <keybind key="A-Print"><action name="Execute" command="~/.config/labwc/screenshot full" /></keybind>
 
     <!--
       ######################## Migrated from Hyprland / Omarchy ########################
