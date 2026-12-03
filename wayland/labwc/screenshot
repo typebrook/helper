@@ -1,0 +1,31 @@
+#!/bin/bash
+# Screenshot for labwc (omasnap only works under Hyprland).
+# Usage: screenshot [region|full] [delay-seconds]
+# Saves to $XDG_PICTURES_DIR, copies to the clipboard, sends a notification.
+set -euo pipefail
+
+mode=${1:-region}
+delay=${2:-0}
+
+dir=$(xdg-user-dir PICTURES 2>/dev/null || echo "$HOME/Pictures")
+mkdir -p "$dir"
+file="$dir/screenshot-$(date +%F_%H%M%S).png"
+
+case "$mode" in
+  region)
+    geom=$(slurp) || exit 0 # Esc cancels the selection
+    sleep "$delay"
+    grim -g "$geom" "$file"
+    ;;
+  full)
+    sleep "$delay"
+    grim "$file"
+    ;;
+  *)
+    echo "usage: $0 [region|full] [delay-seconds]" >&2
+    exit 2
+    ;;
+esac
+
+wl-copy --type image/png <"$file"
+notify-send -i "$file" "Screenshot saved" "$file"
