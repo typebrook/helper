@@ -193,6 +193,7 @@ file.size() {
 alias tma='tmux a'
 alias tmux{.,''}conf="$EDITOR ~/.tmux.conf"
 alias terminal.color='printf "\e[%dm%d dark\e[0m \e[%d;1m%d bold\e[0m\n" {30..37}{,,,}'
+alias font.tty='setfont ter-c32b.psf.gz'
 # }}}
 # NETWORK {{{
 
@@ -398,8 +399,8 @@ gc() { git clone $@; if [ $# = 1 ]; then cd $(basename ${1%.git}); fi }
 gc1() { git clone --depth=1 $1 && cd $(basename $1); }
 alias gls='git log -S'
 cdg() {
-  target=$(sed 's# #/#g' <<<"$@")
-  cd ~/git/$target || cd ~/git
+  dir=$(find ~/git -maxdepth 1 -type d -name "*stre*")
+  cd ${dir-~/git}
 }
 alias cdgg='cd $(git rev-parse --show-toplevel)'
 alias cdgw='cdgg && cd .github/workflows'
