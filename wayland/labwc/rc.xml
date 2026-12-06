@@ -585,7 +585,7 @@
       </action>
     </keybind>
     <keybind key="W-b"><action name="Execute" command="blueman-manager" /></keybind>
-    <keybind key="A-F2"><action name="Execute" command="~/helper/bin/misc/rofi-zhdict" /></keybind>
+    <keybind key="A-F2"><action name="Execute" command="~/.local/bin/rofi-dict" /></keybind>
 
     <!-- Audio -->
 
