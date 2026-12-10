@@ -648,7 +648,8 @@
     </keybind>
     <keybind key="A-F2">
       <action name="Execute">
-        <command>env ROFI_PLUGIN_PATH=/home/pham/.local/lib/rofi rofi -show json-dict -sort -sorting-method normal</command>
+        <!-- <command>env ROFI_PLUGIN_PATH=/home/pham/.local/lib/rofi rofi -show json-dict -sort -sorting-method normal</command> -->
+        <command>rofi-dict</command>
       </action>
     </keybind>
     <keybind key="W-n">
