@@ -549,11 +549,7 @@ alias data.taiwan_county_code='curl --silent https://www.ris.gov.tw/documents/da
 # }}}
 # PASS {{{
 
-alias chp='tig -C ~/.password-store'
-alias chpass='tig -C ~/.password-store'
 alias cd{ps,pass}='cd ~/.password-store'
-alias pgn='pass generate --in-place --clip'
-alias pgc='pass generate --clip'
 words() {
     cat /usr/share/dict/words | grep -E "^[a-z]{4,8}$" | shuf | head -40 | xargs -n${1:-2}
 }

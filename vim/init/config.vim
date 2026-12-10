@@ -204,6 +204,63 @@ augroup InitFileTypes
   endfunc
 
   " }}}
+  " Makefile {{{
+
+  " Fold each target, together with the comments (and .PHONY) right above it
+  au FileType make call InitMakefile()
+  function! InitMakefile()
+    setlocal foldexpr=MakefileLevel() foldmethod=expr foldtext=MakefileFoldText()
+  endfunc
+
+  " Header lines: comments or .PHONY declarations above a target
+  function! s:IsMakeHeader(line)
+    return a:line =~ '^\(#\|\.PHONY\>\)'
+  endfunc
+
+  " Target line: 'name:' or 'name::', but not 'VAR := value' or 'VAR = a:b'
+  function! s:IsMakeTarget(line)
+    return a:line =~ '^[^#\t:= ][^:=]*::\?\([^=]\|$\)'
+  endfunc
+
+  function! MakefileLevel()
+    let line = getline(v:lnum)
+    let prevIsHeader = s:IsMakeHeader(getline(v:lnum - 1))
+
+    if s:IsMakeHeader(line)
+      " Only fold the header block when a target follows it
+      let l = v:lnum + 1
+      while s:IsMakeHeader(getline(l)) | let l += 1 | endwhile
+      if s:IsMakeTarget(getline(l))
+        return prevIsHeader ? 1 : '>1'
+      endif
+      return 0
+    elseif s:IsMakeTarget(line)
+      return prevIsHeader ? 1 : '>1'
+    elseif line =~ '^\t' || line =~ '^\s*$'
+      " Recipe lines and blank lines stay in current fold
+      return '='
+    else
+      " Variables, includes, etc.
+      return 0
+    endif
+  endfunc
+
+  function! MakefileFoldText()
+    let l = v:foldstart
+    let comment = ''
+    while l < v:foldend && s:IsMakeHeader(getline(l))
+      if empty(comment) && getline(l) =~ '^#'
+        let comment = matchstr(getline(l), '^#\+\s*\zs.*')
+      endif
+      let l += 1
+    endwhile
+    let target = matchstr(getline(l), '^[^:]*::\?')
+    let lines = v:foldend - v:foldstart + 1
+    let text = empty(comment) ? target : target.'  # '.comment
+    return text.'  '.repeat('.', max([2, 60 - strwidth(text)])).'  '.lines.' lines'
+  endfunc
+
+  " }}}
   " HTML {{{
 
   " Usage: <leader>cl(ass) or <leader>id to edit html tag attribute
