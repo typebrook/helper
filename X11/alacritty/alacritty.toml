@@ -97,3 +97,7 @@ import = ["/home/pham/.config/alacritty/colors.toml", "/home/pham/.config/alacri
 key = "Return"
 mods = "Shift"
 chars = "\u001B\r"
+
+# Darker "brown" so NetHack doors/brown items differ from gold & stairs (bright yellow)
+[colors.normal]
+yellow = "#B8860B"
