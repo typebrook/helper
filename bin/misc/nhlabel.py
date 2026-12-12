@@ -33,8 +33,11 @@ Farlook takes no game time, but a key you press during that half second can mix 
 It needs number_pad off, and only starts when the cursor sits on the hero (a command prompt).
 Answers are cached per level and square.
 
-Categories: you, pet, monster, object, door, doorway, staircase, altar, fountain, trap,
-feature (anything else), or 'all'.  Hidden by default: doorway, door, you, pet, staircase.
+Categories: you, pet, monster, object, gold (gold pieces), door, doorway, staircase, altar,
+fountain, trap, feature (anything else), or 'all'.
+Hidden by default: doorway, door, you, pet, staircase, gold.
+At most 4 labels per room (--max-per-room), picked in the order creatures > terrain > objects,
+one per description; farlook (;) in the game shows the rest. No labels during #terrain.
 """
 import argparse, codecs, os, re, shlex, signal, subprocess, sys, tempfile, time
 
@@ -45,14 +48,14 @@ FLAGS = {0x1: 'hero', 0x2: 'corpse', 0x4: 'invisible', 0x8: 'detected', 0x10: 'p
 MARK_B, MARK_E = '5150;nhl-b', '5150;nhl-e'           # private OSC bodies, ignored by tmux
 DEC = dict(zip('jklmnqtuvwxa~`0', '┘┐┌└┼─├┤┴┬│▒·◆█'))
 BORING = re.compile(r'walls |^stone$|floor of a room|dark part of a room|corridor|unexplored|^dark |solid rock')
-MAP_WIN = 3                                           # tty's map window id
+MSG_WIN, MAP_WIN = 1, 3                               # tty's message and map window ids
 CSI = re.compile(r'\x1b\[([0-9;?>!]*)([@-~])')
 CSI_PART = re.compile(r'\x1b\[[0-9;?>!]*\Z')
 
 
 # ---------------------------------------------------------------- tile names
 def clean(s):
-    s = re.sub(r'\s*\((mnum|onum|cmap)=\d+\)$', '', s.strip())
+    s = re.sub(r'\s*\((mnum|onum|cmap|warn)=\d+\)$', '', s.strip())
     s = re.sub(r'\s*\(\d+\)$', '', s)
     s = re.sub(r'\b(male|female) ', '', s)              # gender comes from the flags
     s = re.sub(r'^cmap [A-Z] ', '', s)
@@ -100,6 +103,7 @@ class Screen:
         s.sgr, s.g0dec, s.g1dec, s.shift = [], False, False, False
         s.saved = (0, 0, [])
         s.win, s.pending, s.frame, s.skip = None, None, 0, False
+        s.msg, s.terrain = '', False                  # recent message text; #terrain view active
         s.buf, s.dec = '', codecs.getincrementaldecoder('utf-8')('replace')
 
     def feed(s, data):
@@ -119,6 +123,10 @@ class Screen:
                 s.tile[s.r][s.c], s.pending = s.pending, None
             else:
                 s.tile[s.r][s.c] = None
+        if s.win == MSG_WIN:
+            s.msg = (s.msg + ch)[-40:]
+            if s.msg.endswith('Showing known'):      # "#terrain": "Showing known terrain[, traps...] only..."
+                s.terrain = True
         s.c += 1
 
     def _csi(s, params, fin):
@@ -143,6 +151,7 @@ class Screen:
             rows = range(s.r + 1, s.R) if mode == 0 else range(0, s.r) if mode == 1 else range(s.R)
             for r in rows:
                 s._clear(r, 0, s.C)
+            if mode == 2: s.terrain = False             # full redraw (docrt) ends the #terrain view
             if mode == 0 and 0 <= s.r < s.R: s._clear(s.r, s.c, s.C)
             if mode == 1 and 0 <= s.r < s.R: s._clear(s.r, 0, s.c + 1)
         elif fin == 'm':
@@ -200,9 +209,13 @@ class Screen:
 
 
 # ---------------------------------------------------------------- what to label
-CATEGORIES = ['you', 'pet', 'monster', 'object', 'door', 'doorway', 'staircase',
+CATEGORIES = ['you', 'pet', 'monster', 'object', 'gold', 'door', 'doorway', 'staircase',
               'altar', 'fountain', 'trap', 'feature']
-DEFAULT_HIDDEN = ['doorway', 'door', 'you', 'pet', 'staircase']
+DEFAULT_HIDDEN = ['doorway', 'door', 'you', 'pet', 'staircase', 'gold']
+# label priority (also the per-room cut-off order): creatures > terrain features > objects
+PRIORITY = {'you': 0, 'pet': 0, 'monster': 0, 'door': 1, 'doorway': 1, 'staircase': 1, 'altar': 1,
+            'fountain': 1, 'trap': 1, 'feature': 1, 'object': 2, 'gold': 2}
+MAX_PER_ROOM = 4
 FEATURE_CATS = [('doorway', r'^doorway$|broken door|no door'), ('door', r'\bdoor\b'),
                 ('staircase', r'staircase|ladder'), ('altar', r'altar'),
                 ('fountain', r'fountain|sink|throne|grave'),
@@ -213,7 +226,7 @@ def category(name, kind, fl):
     if fl & 0x1: return 'you'
     if fl & 0x10: return 'pet'
     if kind == 'mon': return 'monster'
-    if kind == 'obj': return 'object'
+    if kind == 'obj': return 'gold' if name == 'gold piece' else 'object'
     for cat, pat in FEATURE_CATS:
         if re.search(pat, name): return cat
     return 'feature'
@@ -241,8 +254,31 @@ def hero_pos(scr):
     return None
 
 
+NOT_ROOM = re.compile(r'walls |corridor|door|unexplored|^stone$|solid rock')
+
+
+def room_ids(scr, names):
+    """(row, col) -> room number, by flood fill over connected room squares (floor and what
+    stands on it). Walls, doors, doorways and corridors separate rooms."""
+    def inside(r, c):
+        t = scr.tile[r][c] if 0 <= r < scr.R and 0 <= c < scr.C else None
+        return bool(t) and not NOT_ROOM.search(names.get(t[0], ('', ''))[0])
+    rid, n = {}, 0
+    for r in range(scr.R):
+        for c in range(scr.C):
+            if (r, c) in rid or not inside(r, c): continue
+            todo = [(r, c)]; rid[(r, c)] = n
+            while todo:
+                y, x = todo.pop()
+                for q in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                    if q not in rid and inside(*q):
+                        rid[q] = n; todo.append(q)
+            n += 1
+    return rid
+
+
 def targets(scr, names, hidden=(), shown=(), resolved=None):
-    out, dlvl = [], screen_dlvl(scr)
+    out, dlvl, rid = [], screen_dlvl(scr), room_ids(scr, names)
     for r in range(scr.R):
         for c in range(scr.C):
             t = scr.tile[r][c]
@@ -254,18 +290,21 @@ def targets(scr, names, hidden=(), shown=(), resolved=None):
             key = (dlvl, r, c, tile)
             if resolved and resolved.get(key): name = resolved[key]
             desc = f'you ({name})' if cat == 'you' else f'pet {name}' if cat == 'pet' else name
-            rank = CATEGORIES.index(cat)
+            rank = PRIORITY[cat]
             extra = [FLAGS[b] for b in (0x4, 0x8, 0x20, 0x80) if fl & b]
             if extra: desc += ' [' + ', '.join(extra) + ']'
             out.append(dict(r=r, c=c, ch=scr.ch[r][c], at=scr.at[r][c], tile=tile, flags=fl, desc=desc, rank=rank, cat=cat,
-                            key=key, shared=tile in SHARED_TILES))
+                            key=key, shared=tile in SHARED_TILES,
+                            group=(rid[(r, c)], desc) if (r, c) in rid else None))
     out = [it for it in out if wanted(it, hidden, shown)]
     out.sort(key=lambda x: (x['rank'], x['r'], x['c']))
     return out
 
 
 # ---------------------------------------------------------------- layout
-def plan(scr, items, top=1, bottom_reserved=2):
+def plan(scr, items, solid=frozenset(), top=1, bottom_reserved=2, max_per_room=MAX_PER_ROOM):
+    """solid: tile numbers of creatures and objects. Leader lines may cross only blank space and
+    terrain, never a creature or object, labelled or not (hidden ones like you and your pet too)."""
     R, C = scr.R, scr.C
     used, tcells = set(), {(it['r'], it['c']) for it in items}
     last_row = R - 1 - bottom_reserved
@@ -274,10 +313,13 @@ def plan(scr, items, top=1, bottom_reserved=2):
         return top <= r <= last_row and 0 <= c < C and (r, c) not in used and (r, c) not in tcells \
             and scr.ch[r][c] == ' '
 
-    def passable(r, c):                 # leader lines may also cross floor and walls
+    def passable(r, c):                 # blank space or terrain (floor, walls, corridors, doors...)
         if not (top <= r <= last_row and 0 <= c < C) or (r, c) in used or (r, c) in tcells:
             return False
-        return scr.ch[r][c] == ' ' or scr.tile[r][c] is not None
+        t = scr.tile[r][c]
+        if t is None:
+            return scr.ch[r][c] == ' '
+        return t[0] not in solid and not t[1] & 0x15         # hero, invisible, pet
 
     def free_run(r, c0, c1):            # label cells [c0, c1) plus one padding cell each side
         return all(blank(r, c) for c in range(c0, c1)) and \
@@ -290,8 +332,13 @@ def plan(scr, items, top=1, bottom_reserved=2):
         if any(q in used for q in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1))): k += 4  # hugging a line
         return k
 
-    placed = []
-    for it in items:
+    placed, done, per_room = [], set(), {}
+    for it in items:                                         # items come in PRIORITY order
+        grp = it.get('group')
+        if grp in done:                                        # one label per description per room
+            continue
+        if grp and max_per_room and per_room.get(grp[0], 0) >= max_per_room:
+            continue                                         # room is full: farlook (;) shows the rest
         r, c, L = it['r'], it['c'], len(it['desc'])          # plain text label
         cands = []
         for side in (1, -1):                                 # same row, right / left
@@ -301,7 +348,8 @@ def plan(scr, items, top=1, bottom_reserved=2):
                 lab0 = c + g + 2 if side == 1 else c - g - 1 - L
                 if lab0 < 0 or lab0 + L > C: break
                 if blank(r, c + side * (g + 1)) and free_run(r, lab0, lab0 + L):
-                    cands.append((sum(step(*q) for q in lead), [(q, '─') for q in lead], (r, lab0)))
+                    segs = [(q, '─') for q in lead + [(r, c + side * (g + 1))]]   # line runs up to the label
+                    cands.append((sum(step(*q) for q in lead), segs, (r, lab0)))
         for d in (-1, 1):                                    # vertical, then elbow right / left
             for k in range(2, 14):
                 col = [(r + d * j, c) for j in range(1, k)]
@@ -315,7 +363,8 @@ def plan(scr, items, top=1, bottom_reserved=2):
                         if all(passable(*q) for q in lead) and blank(er, c + side * (g + 1)) \
                                 and free_run(er, lab0, lab0 + L):
                             elbow = {(-1, 1): '╭', (-1, -1): '╮', (1, 1): '╰', (1, -1): '╯'}[(d, side)]
-                            segs = [(q, '│') for q in col] + [((er, c), elbow)] + [(q, '─') for q in lead]
+                            segs = [(q, '│') for q in col] + [((er, c), elbow)] + \
+                                   [(q, '─') for q in lead + [(er, c + side * (g + 1))]]
                             cost = 3 + sum(step(*q) for q, _ in segs)
                             cands.append((cost, segs, (er, lab0)))
                             break
@@ -325,6 +374,8 @@ def plan(scr, items, top=1, bottom_reserved=2):
         for (q, _g) in segs: used.add(q)
         for cc in range(l0 - 1, l0 + L + 1): used.add((lr, cc))
         placed.append(dict(item=it, segs=segs, label=(lr, l0)))
+        if grp:
+            done.add(grp); per_room[grp[0]] = per_room.get(grp[0], 0) + 1
     return placed
 
 
@@ -332,12 +383,24 @@ def plan(scr, items, top=1, bottom_reserved=2):
 def cup(r, c): return f'\x1b[{r + 1};{c + 1}H'
 
 
-def render(scr, placed, prev_cells):
+LEADER_BG = '100'                                       # gray background for leaders over corridors
+
+
+def render(scr, placed, prev_cells, keep=frozenset(), floors=frozenset()):
+    """Where a leader crosses terrain it stays visible: on corridors (keep) the leader shows as a
+    background color; on other terrain except floor (walls, doors, fountains...) the line has a gap."""
     cells = {}                                           # (r,c) -> text to draw there
     for pl in placed:
         it = pl['item']
         for (p, g) in pl['segs']:
-            cells[p] = f'\x1b[0;90m{g}'
+            t = scr.tile[p[0]][p[1]]
+            if t and t[0] in keep:
+                at = scr.at[p[0]][p[1]]
+                cells[p] = f'\x1b[0;{at + ";" if at else ""}{LEADER_BG}m{scr.ch[p[0]][p[1]]}'
+            elif t and scr.ch[p[0]][p[1]] != ' ' and t[0] not in floors:
+                continue                                     # gap: leave the terrain visible
+            else:
+                cells[p] = f'\x1b[0;90m{g}'
         lr, l0 = pl['label']
         for k, ch in enumerate(it['desc']):
             cells[(lr, l0 + k)] = f'\x1b[0;30;107m{ch}'   # black on bright white
@@ -379,7 +442,9 @@ def farlook(target, hero, cell, log=lambda m: None):
     top = lambda: tmux('capture-pane', '-p', '-t', target, '-S', '0', '-E', '0')
     if disp('#{pane_in_mode}') != '0': return None
     if tuple(map(int, disp('#{cursor_y} #{cursor_x}').split())) != hero: return None   # not at a command prompt
-    if '--More--' in top(): return None
+    line0 = top()
+    if '--More--' in line0 or re.search(r'Pick|Move cursor|For instructions|[?\]:]\s*$', line0):
+        return None                                   # the game is asking something: keep out
     keys = getpos_keys(cell[0] - hero[0], cell[1] - hero[1])
     tmux('send-keys', '-t', target, '\\;', *keys)       # '\;': a bare ';' is tmux's command separator
     time.sleep(0.5)
@@ -430,6 +495,8 @@ def main():
     ap.add_argument('--idle', type=float, default=3.0, metavar='SEC',
                     help='--farlook waits this long with no game output before typing (default 3)')
     ap.add_argument('--verbose', action='store_true', help='log farlook activity to stderr')
+    ap.add_argument('--max-per-room', type=int, default=MAX_PER_ROOM, metavar='N',
+                    help=f'at most N labels per room, creatures > terrain > objects (default {MAX_PER_ROOM}, 0: no limit)')
     ap.add_argument('--no-default-hide', action='store_true',
                     help=f'do not hide the default categories ({",".join(DEFAULT_HIDDEN)})')
     ap.epilog = 'categories: ' + ', '.join(CATEGORIES) + ', all.  default hidden: ' + ', '.join(DEFAULT_HIDDEN)
@@ -440,6 +507,10 @@ def main():
     if 'all' in shown: shown = list(CATEGORIES)
     if 'all' in hidden: hidden = list(CATEGORIES)
     names = load_tiles(a.lst)
+    corridors = frozenset(t for t, (n, _k) in names.items() if 'corridor' in n)
+    floors = frozenset(t for t, (n, _k) in names.items() if n in ('floor of a room', 'dark part of a room'))
+    solid = frozenset(t for t, (n, k) in names.items()                   # creatures and objects
+                      if k != 'map' or n.startswith('warning'))
 
     if a.replay:
         scr = Screen(60, 250)
@@ -472,15 +543,16 @@ def main():
                 items = targets(scr, names, hidden, shown, resolved)
                 if a.print:
                     print_items(items); break
-                placed = plan(scr, items)
-                out, drawn = render(scr, placed, drawn)
+                placed = [] if scr.terrain else plan(scr, items, solid, max_per_room=a.max_per_room)
+                out, drawn = render(scr, placed, drawn, corridors, floors)
                 with open(tty, 'w') as t:
                     t.write(out)
                 if a.once:
                     print(f'labelled {len(placed)} of {len(items)} interesting cells', file=sys.stderr)
                     break
             now = time.time()
-            if a.farlook and not (a.once or a.print) and now - last_data > a.idle and now - last_look > a.idle:
+            if a.farlook and not (a.once or a.print or scr.terrain) \
+                    and now - last_data > a.idle and now - last_look > a.idle:
                 todo = [it for it in items if it['shared'] and it['key'] not in resolved]
                 hero = hero_pos(scr)
                 if todo and hero:
