@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""nhlabel - automatic leader-line labels for a tty NetHack running in a tmux pane.
+
+Requires the game to run with OPTIONS=windowtype:tty and OPTIONS=vt_tiledata, so every
+map cell arrives wrapped in  ESC[1;0;<tile>;<flags>z ... ESC[1;1z .
+
+How it works
+  * `tmux pipe-pane` copies the pane's raw output into a log file.
+  * A small terminal model replays that stream: characters, colors, and the tile+flags
+    of every map cell (vt_tiledata). Tile numbers are named from tilemappings.lst.
+  * On every "frame done" code (ESC[1;3z) it lays out a label per interesting cell
+    (monsters, objects, stairs, doors, traps...) in blank screen space, with a leader line,
+    and writes it straight to the pane's tty. Previous labels are erased by restoring the
+    cells from the model. Our own writes are wrapped in private OSC markers so the parser
+    skips them when they come back through pipe-pane.
+
+Display only: nothing is sent to the game, except one Ctrl-R (redraw) at start unless
+--no-redraw is given, and farlook keys when --farlook is given.
+
+Usage
+  nhlabel.py [-t TARGET]            watch mode: relabel after every turn, Ctrl-C to stop
+  nhlabel.py -t :2 --once           label once and exit (labels stay until the game redraws)
+  nhlabel.py -t :2 --print          list interesting map cells with names, draw nothing
+  nhlabel.py --replay raw.log       --print, but from an existing raw log file
+  nhlabel.py --show pet,staircase   also label normally hidden categories
+  nhlabel.py --hide object,lichen   hide whole categories or anything whose name contains a word
+  nhlabel.py --no-default-hide      label everything (you, pet, doorways and stairs included)
+  nhlabel.py --farlook              also name corpses ("gnome corpse") by farlooking them
+
+--farlook (opt-in) TYPES INTO THE GAME: after --idle seconds with no game output it sends
+';' + cursor keys + '.' for one unnamed corpse (or other shared tile) and reads the answer.
+Farlook takes no game time, but a key you press during that half second can mix with ours.
+It needs number_pad off, and only starts when the cursor sits on the hero (a command prompt).
+Answers are cached per level and square.
+
+Categories: you, pet, monster, object, door, doorway, staircase, altar, fountain, trap,
+feature (anything else), or 'all'.  Hidden by default: doorway, door, you, pet, staircase.
+"""
+import argparse, codecs, os, re, shlex, signal, subprocess, sys, tempfile, time
+
+LST_DEFAULT = os.path.expanduser('~/aur/nethack-git/src/NetHack/util/tilemappings.lst')
+FLAGS = {0x1: 'hero', 0x2: 'corpse', 0x4: 'invisible', 0x8: 'detected', 0x10: 'pet', 0x20: 'ridden',
+         0x40: 'statue', 0x80: 'pile', 0x100: 'lava', 0x200: 'ice/sink', 0x400: 'unlit',
+         0x800: 'unexplored', 0x1000: 'male', 0x2000: 'female', 0x4000: 'badcoord'}
+MARK_B, MARK_E = '5150;nhl-b', '5150;nhl-e'           # private OSC bodies, ignored by tmux
+DEC = dict(zip('jklmnqtuvwxa~`0', '┘┐┌└┼─├┤┴┬│▒·◆█'))
+BORING = re.compile(r'walls |^stone$|floor of a room|dark part of a room|corridor|unexplored|^dark |solid rock')
+MAP_WIN = 3                                           # tty's map window id
+CSI = re.compile(r'\x1b\[([0-9;?>!]*)([@-~])')
+CSI_PART = re.compile(r'\x1b\[[0-9;?>!]*\Z')
+
+
+# ---------------------------------------------------------------- tile names
+def clean(s):
+    s = re.sub(r'\s*\((mnum|onum|cmap)=\d+\)$', '', s.strip())
+    s = re.sub(r'\s*\(\d+\)$', '', s)
+    s = re.sub(r'\b(male|female) ', '', s)              # gender comes from the flags
+    s = re.sub(r'^cmap [A-Z] ', '', s)
+    s = re.sub(r'^(\w+) \1 ', r'\1 ', s)              # "chaotic chaotic altar" -> "chaotic altar"
+    s = s.split(' / ')[0]                             # unidentified appearance only: no spoilers
+    return s.strip()
+
+
+SHARED = [(r'^body of ', 'corpse', 'obj'), (r'^swallow ', 'engulfing monster', 'mon')]
+SHARED_TILES = set()                                   # tiles that stand for several things
+
+
+def load_tiles(path):
+    """tile -> (name, kind). Several glyphs can share one tile (every corpse is tile 1056),
+    and vt_tiledata only sends the tile, so a shared tile gets a generic name."""
+    seen = {}                                          # tile -> [kind, set of names]
+    with open(path, errors='replace') as f:
+        for line in f:
+            m = re.match(r'glyph\[\d+\] \[(\d+)\] (.*)', line)
+            if not m: continue
+            name = re.sub(r'^(piletop|pet|detected|ridden) ', '', clean(m.group(2)))
+            kind = 'obj' if 'onum=' in line or re.match(r'(body|statue) of ', name) else \
+                   'mon' if 'mnum=' in line else 'map'
+            seen.setdefault(int(m.group(1)), [kind, set()])[1].add(name)
+    names = {}
+    for tile, (kind, ns) in seen.items():
+        if len(ns) == 1:
+            name = next(iter(ns))
+        else:
+            hit = next(((g, k) for pat, g, k in SHARED if all(re.match(pat, n) for n in ns)), None)
+            name, kind = hit if hit else (min(ns, key=len), kind)
+            SHARED_TILES.add(tile)
+        names[tile] = (name, kind)
+    return names
+
+
+# ---------------------------------------------------------------- terminal model
+class Screen:
+    def __init__(s, rows, cols):
+        s.R, s.C = rows, cols
+        s.ch = [[' '] * cols for _ in range(rows)]
+        s.at = [[''] * cols for _ in range(rows)]
+        s.tile = [[None] * cols for _ in range(rows)]
+        s.r = s.c = 0
+        s.sgr, s.g0dec, s.g1dec, s.shift = [], False, False, False
+        s.saved = (0, 0, [])
+        s.win, s.pending, s.frame, s.skip = None, None, 0, False
+        s.buf, s.dec = '', codecs.getincrementaldecoder('utf-8')('replace')
+
+    def feed(s, data):
+        s.buf += s.dec.decode(data)
+        s._run()
+
+    def _clear(s, r, c0, c1):
+        for c in range(max(0, c0), min(s.C, c1)):
+            s.ch[r][c], s.at[r][c], s.tile[r][c] = ' ', '', None
+
+    def _put(s, ch):
+        if (s.g1dec if s.shift else s.g0dec) and ch in DEC:
+            ch = DEC[ch]
+        if 0 <= s.r < s.R and 0 <= s.c < s.C:
+            s.ch[s.r][s.c], s.at[s.r][s.c] = ch, ';'.join(s.sgr)
+            if s.pending is not None and s.win == MAP_WIN:
+                s.tile[s.r][s.c], s.pending = s.pending, None
+            else:
+                s.tile[s.r][s.c] = None
+        s.c += 1
+
+    def _csi(s, params, fin):
+        if params.startswith(('?', '>', '!')):
+            return
+        p = [int(x) if x.isdigit() else 0 for x in params.split(';')] if params else []
+        n = p[0] if p and p[0] else 1
+        if fin in 'Hf':
+            s.r = (p[0] - 1 if p and p[0] else 0)
+            s.c = (p[1] - 1 if len(p) > 1 and p[1] else 0)
+        elif fin == 'A': s.r = max(0, s.r - n)
+        elif fin == 'B': s.r = min(s.R - 1, s.r + n)
+        elif fin == 'C': s.c += n
+        elif fin == 'D': s.c = max(0, s.c - n)
+        elif fin == 'G': s.c = n - 1
+        elif fin == 'd': s.r = n - 1
+        elif fin == 'K' and 0 <= s.r < s.R:
+            mode = p[0] if p else 0
+            s._clear(s.r, *( (s.c, s.C) if mode == 0 else (0, s.c + 1) if mode == 1 else (0, s.C) ))
+        elif fin == 'J':
+            mode = p[0] if p else 0
+            rows = range(s.r + 1, s.R) if mode == 0 else range(0, s.r) if mode == 1 else range(s.R)
+            for r in rows:
+                s._clear(r, 0, s.C)
+            if mode == 0 and 0 <= s.r < s.R: s._clear(s.r, s.c, s.C)
+            if mode == 1 and 0 <= s.r < s.R: s._clear(s.r, 0, s.c + 1)
+        elif fin == 'm':
+            for v in (params.split(';') if params else ['0']):
+                if v in ('', '0'): s.sgr = []
+                else: s.sgr.append(v)
+        elif fin == 'z' and p and p[0] == 1 and len(p) > 1:
+            if p[1] == 0 and len(p) > 2: s.pending = (p[2], p[3] if len(p) > 3 else 0)
+            elif p[1] == 1: s.pending = None
+            elif p[1] == 2 and len(p) > 2: s.win = p[2]
+            elif p[1] == 3: s.frame += 1
+
+    def _run(s):
+        b, i, n = s.buf, 0, len(s.buf)
+        while i < n:
+            c = b[i]
+            if c == '\x1b':
+                if i + 1 >= n: break
+                d = b[i + 1]
+                if d == '[':
+                    m = CSI.match(b, i)
+                    if not m:
+                        if CSI_PART.match(b, i): break        # incomplete, wait for more
+                        i += 2; continue
+                    if not s.skip: s._csi(m.group(1), m.group(2))
+                    i = m.end(); continue
+                if d == ']':
+                    ends = [e for e in (b.find('\x07', i), b.find('\x1b\\', i)) if e != -1]
+                    if not ends: break
+                    e = min(ends); body = b[i + 2:e]
+                    i = e + (1 if b[e] == '\x07' else 2)
+                    if body == MARK_B: s.skip = True
+                    elif body == MARK_E: s.skip = False
+                    continue
+                if d in '()':
+                    if i + 2 >= n: break
+                    if not s.skip:
+                        if d == '(': s.g0dec = b[i + 2] == '0'
+                        else: s.g1dec = b[i + 2] == '0'
+                    i += 3; continue
+                if not s.skip:
+                    if d == '7': s.saved = (s.r, s.c, list(s.sgr))
+                    elif d == '8': s.r, s.c, s.sgr = s.saved[0], s.saved[1], list(s.saved[2])
+                    elif d == 'M': s.r = max(0, s.r - 1)
+                i += 2; continue
+            if not s.skip:
+                if c == '\r': s.c = 0
+                elif c == '\n': s.r = min(s.R - 1, s.r + 1)
+                elif c == '\b': s.c = max(0, s.c - 1)
+                elif c == '\x0e': s.shift = True
+                elif c == '\x0f': s.shift = False
+                elif c >= ' ': s._put(c)
+            i += 1
+        s.buf = b[i:]
+
+
+# ---------------------------------------------------------------- what to label
+CATEGORIES = ['you', 'pet', 'monster', 'object', 'door', 'doorway', 'staircase',
+              'altar', 'fountain', 'trap', 'feature']
+DEFAULT_HIDDEN = ['doorway', 'door', 'you', 'pet', 'staircase']
+FEATURE_CATS = [('doorway', r'^doorway$|broken door|no door'), ('door', r'\bdoor\b'),
+                ('staircase', r'staircase|ladder'), ('altar', r'altar'),
+                ('fountain', r'fountain|sink|throne|grave'),
+                ('trap', r'trap|pit$|^hole$|land mine|squeaky board|^web$|magic portal|level teleporter')]
+
+
+def category(name, kind, fl):
+    if fl & 0x1: return 'you'
+    if fl & 0x10: return 'pet'
+    if kind == 'mon': return 'monster'
+    if kind == 'obj': return 'object'
+    for cat, pat in FEATURE_CATS:
+        if re.search(pat, name): return cat
+    return 'feature'
+
+
+def wanted(it, hidden, shown):
+    """Category or name-substring rules; --show beats --hide."""
+    def hit(rules):
+        return any(x == it['cat'] or (x not in CATEGORIES and x in it['desc'].lower()) for x in rules)
+    return hit(shown) or not hit(hidden)
+
+
+def screen_dlvl(scr):
+    for r in range(scr.R - 1, -1, -1):
+        m = re.search(r'Dlvl:(\d+)', ''.join(scr.ch[r]))
+        if m: return int(m.group(1))
+    return 0
+
+
+def hero_pos(scr):
+    for r in range(scr.R):
+        for c in range(scr.C):
+            t = scr.tile[r][c]
+            if t and t[1] & 0x1: return (r, c)
+    return None
+
+
+def targets(scr, names, hidden=(), shown=(), resolved=None):
+    out, dlvl = [], screen_dlvl(scr)
+    for r in range(scr.R):
+        for c in range(scr.C):
+            t = scr.tile[r][c]
+            if not t: continue
+            tile, fl = t
+            name, kind = names.get(tile, (f'tile {tile}', 'map'))
+            if BORING.search(name) or fl & 0x800: continue
+            cat = category(name, kind, fl)
+            key = (dlvl, r, c, tile)
+            if resolved and resolved.get(key): name = resolved[key]
+            desc = f'you ({name})' if cat == 'you' else f'pet {name}' if cat == 'pet' else name
+            rank = CATEGORIES.index(cat)
+            extra = [FLAGS[b] for b in (0x4, 0x8, 0x20, 0x80) if fl & b]
+            if extra: desc += ' [' + ', '.join(extra) + ']'
+            out.append(dict(r=r, c=c, ch=scr.ch[r][c], at=scr.at[r][c], tile=tile, flags=fl, desc=desc, rank=rank, cat=cat,
+                            key=key, shared=tile in SHARED_TILES))
+    out = [it for it in out if wanted(it, hidden, shown)]
+    out.sort(key=lambda x: (x['rank'], x['r'], x['c']))
+    return out
+
+
+# ---------------------------------------------------------------- layout
+def plan(scr, items, top=1, bottom_reserved=2):
+    R, C = scr.R, scr.C
+    used, tcells = set(), {(it['r'], it['c']) for it in items}
+    last_row = R - 1 - bottom_reserved
+
+    def blank(r, c):
+        return top <= r <= last_row and 0 <= c < C and (r, c) not in used and (r, c) not in tcells \
+            and scr.ch[r][c] == ' '
+
+    def passable(r, c):                 # leader lines may also cross floor and walls
+        if not (top <= r <= last_row and 0 <= c < C) or (r, c) in used or (r, c) in tcells:
+            return False
+        return scr.ch[r][c] == ' ' or scr.tile[r][c] is not None
+
+    def free_run(r, c0, c1):            # label cells [c0, c1) plus one padding cell each side
+        return all(blank(r, c) for c in range(c0, c1)) and \
+            (c0 - 1 < 0 or blank(r, c0 - 1) or (r, c0 - 1) in used) and \
+            (c1 >= C or blank(r, c1))
+
+    def step(r, c):                     # cost of one leader cell
+        k = 1
+        if scr.ch[r][c] != ' ': k += 3                      # crossing a map square
+        if any(q in used for q in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1))): k += 4  # hugging a line
+        return k
+
+    placed = []
+    for it in items:
+        r, c, L = it['r'], it['c'], len(it['desc'])          # plain text label
+        cands = []
+        for side in (1, -1):                                 # same row, right / left
+            for g in range(2, C):
+                lead = [(r, c + side * k) for k in range(1, g + 1)]
+                if not passable(*lead[-1]): break
+                lab0 = c + g + 2 if side == 1 else c - g - 1 - L
+                if lab0 < 0 or lab0 + L > C: break
+                if blank(r, c + side * (g + 1)) and free_run(r, lab0, lab0 + L):
+                    cands.append((sum(step(*q) for q in lead), [(q, '─') for q in lead], (r, lab0)))
+        for d in (-1, 1):                                    # vertical, then elbow right / left
+            for k in range(2, 14):
+                col = [(r + d * j, c) for j in range(1, k)]
+                er = r + d * k
+                if not all(passable(*q) for q in col) or not passable(er, c): break
+                for side in (1, -1):
+                    for g in range(2, 6):
+                        lead = [(er, c + side * j) for j in range(1, g + 1)]
+                        lab0 = c + g + 2 if side == 1 else c - g - 1 - L
+                        if lab0 < 0 or lab0 + L > C: continue
+                        if all(passable(*q) for q in lead) and blank(er, c + side * (g + 1)) \
+                                and free_run(er, lab0, lab0 + L):
+                            elbow = {(-1, 1): '╭', (-1, -1): '╮', (1, 1): '╰', (1, -1): '╯'}[(d, side)]
+                            segs = [(q, '│') for q in col] + [((er, c), elbow)] + [(q, '─') for q in lead]
+                            cost = 3 + sum(step(*q) for q, _ in segs)
+                            cands.append((cost, segs, (er, lab0)))
+                            break
+        if not cands:
+            continue
+        _, segs, (lr, l0) = min(cands, key=lambda x: x[0])
+        for (q, _g) in segs: used.add(q)
+        for cc in range(l0 - 1, l0 + L + 1): used.add((lr, cc))
+        placed.append(dict(item=it, segs=segs, label=(lr, l0)))
+    return placed
+
+
+# ---------------------------------------------------------------- drawing
+def cup(r, c): return f'\x1b[{r + 1};{c + 1}H'
+
+
+def render(scr, placed, prev_cells):
+    cells = {}                                           # (r,c) -> text to draw there
+    for pl in placed:
+        it = pl['item']
+        for (p, g) in pl['segs']:
+            cells[p] = f'\x1b[0;90m{g}'
+        lr, l0 = pl['label']
+        for k, ch in enumerate(it['desc']):
+            cells[(lr, l0 + k)] = f'\x1b[0;30;107m{ch}'   # black on bright white
+    out = [f'\x1b]{MARK_B}\x07', '\x1b7', '\x1b(B\x0f']
+    for (r, c) in prev_cells - cells.keys():             # erase stale label cells from the model
+        at = scr.at[r][c]
+        out.append(cup(r, c) + (f'\x1b[0;{at}m' if at else '\x1b[0m') + scr.ch[r][c])
+    for (r, c), txt in sorted(cells.items()):
+        out.append(cup(r, c) + txt)
+    out += ['\x1b[0m', '\x1b8', f'\x1b]{MARK_E}\x07']
+    return ''.join(out), set(cells)
+
+
+# ---------------------------------------------------------------- main
+def tmux(*args):
+    return subprocess.run(['tmux', *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+MOVES = {(0, 1): 'j', (0, -1): 'k', (1, 0): 'l', (-1, 0): 'h',
+         (1, 1): 'n', (-1, 1): 'b', (1, -1): 'u', (-1, -1): 'y'}
+
+
+def getpos_keys(dr, dc):
+    """hjklyubn keys (capitals move 8) to move the getpos cursor by (dr, dc). Needs number_pad off."""
+    keys = []
+    while dr or dc:
+        sr, sc = (dr > 0) - (dr < 0), (dc > 0) - (dc < 0)
+        n = min(abs(dr), abs(dc)) if sr and sc else abs(dr) or abs(dc)
+        k = MOVES[(sc, sr)]
+        keys += [k.upper()] * (n // 8) + [k] * (n % 8)
+        dr, dc = dr - sr * n, dc - sc * n
+    return keys
+
+
+def farlook(target, hero, cell, log=lambda m: None):
+    """Ask the game what is at cell with ';' (takes no game time). Returns a name or None.
+    Gives up, pressing Escape if it already started, whenever the game is not where expected."""
+    disp = lambda fmt: tmux('display', '-p', '-t', target, fmt)
+    top = lambda: tmux('capture-pane', '-p', '-t', target, '-S', '0', '-E', '0')
+    if disp('#{pane_in_mode}') != '0': return None
+    if tuple(map(int, disp('#{cursor_y} #{cursor_x}').split())) != hero: return None   # not at a command prompt
+    if '--More--' in top(): return None
+    keys = getpos_keys(cell[0] - hero[0], cell[1] - hero[1])
+    tmux('send-keys', '-t', target, '\\;', *keys)       # '\;': a bare ';' is tmux's command separator
+    time.sleep(0.5)
+    if tuple(map(int, disp('#{cursor_y} #{cursor_x}').split())) != cell or 'Pick' not in top() and not keys:
+        tmux('send-keys', '-t', target, 'Escape')
+        log(f'farlook: cursor not on {cell}, cancelled')
+        return None
+    tmux('send-keys', '-t', target, '.')
+    for _ in range(20):
+        time.sleep(0.1)
+        line = top().replace('--More--', '').strip()
+        if line and not line.startswith('Pick'):
+            break
+    else:
+        return None
+    if '--More--' in top():
+        tmux('send-keys', '-t', target, 'Escape')
+    m = re.match(r'^\S\s+(.*)$', line)
+    if not m: return None
+    text = m.group(1)
+    inner = re.search(r'\(([^()]*)\)\s*$', text)       # "a piece of food (a gnome corpse)"
+    name = re.sub(r'^(an?|the|some) ', '', (inner.group(1) if inner else text).strip())
+    log(f'farlook {cell}: {line!r} -> {name!r}')
+    return name or None
+
+
+def print_items(items):
+    for it in items:
+        fl = ','.join(n for b, n in FLAGS.items() if it['flags'] & b) or '-'
+        print(f"row {it['r']:2} col {it['c']:3}  {it['ch']}  tile {it['tile']:5}  flags {it['flags']:5} ({fl:12})  {it['cat']:9}  {it['desc']}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('-t', '--target', default=':2', help='tmux pane running tty NetHack (default :2)')
+    ap.add_argument('--lst', default=LST_DEFAULT, help='tilemappings.lst from a matching NetHack build')
+    ap.add_argument('--once', action='store_true', help='draw labels once and exit')
+    ap.add_argument('--print', action='store_true', help='list labelled cells, draw nothing')
+    ap.add_argument('--replay', metavar='LOG', help='read a raw log instead of a live pane (implies --print)')
+    ap.add_argument('--no-redraw', action='store_true', help='do not send Ctrl-R at start')
+    ap.add_argument('--log', help='raw stream log path (default: temp file)')
+    ap.add_argument('--hide', default='', metavar='LIST',
+                    help='comma list of categories or name substrings to hide, added to the defaults')
+    ap.add_argument('--show', default='', metavar='LIST',
+                    help='comma list of categories or name substrings to show, overriding --hide and defaults')
+    ap.add_argument('--farlook', action='store_true',
+                    help='name corpses and other shared tiles by sending farlook (;) to the game when idle')
+    ap.add_argument('--idle', type=float, default=3.0, metavar='SEC',
+                    help='--farlook waits this long with no game output before typing (default 3)')
+    ap.add_argument('--verbose', action='store_true', help='log farlook activity to stderr')
+    ap.add_argument('--no-default-hide', action='store_true',
+                    help=f'do not hide the default categories ({",".join(DEFAULT_HIDDEN)})')
+    ap.epilog = 'categories: ' + ', '.join(CATEGORIES) + ', all.  default hidden: ' + ', '.join(DEFAULT_HIDDEN)
+    a = ap.parse_args()
+    split = lambda v: [x.strip().lower() for x in v.split(',') if x.strip()]
+    hidden = ([] if a.no_default_hide else list(DEFAULT_HIDDEN)) + split(a.hide)
+    shown = split(a.show)
+    if 'all' in shown: shown = list(CATEGORIES)
+    if 'all' in hidden: hidden = list(CATEGORIES)
+    names = load_tiles(a.lst)
+
+    if a.replay:
+        scr = Screen(60, 250)
+        scr.feed(open(a.replay, 'rb').read())
+        print_items(targets(scr, names, hidden, shown))
+        return
+
+    w, h, tty = tmux('display', '-p', '-t', a.target, '#{pane_width} #{pane_height} #{pane_tty}').split()
+    scr = Screen(int(h), int(w))
+    log = a.log or os.path.join(tempfile.gettempdir(), f'nhlabel-{os.getuid()}-{re.sub(r"\W", "_", a.target)}.log')
+    open(log, 'w').close()
+    tmux('pipe-pane', '-t', a.target, f'cat >> {shlex.quote(log)}')
+    if not a.no_redraw:
+        tmux('send-keys', '-t', a.target, 'C-r')
+
+    drawn, seen_frame, last_data = set(), 0, time.time()
+    resolved, items, last_look = {}, [], 0.0           # farlook cache: (dlvl, row, col, tile) -> name
+    say = (lambda m: print(m, file=sys.stderr, flush=True)) if a.verbose else (lambda m: None)
+    stop = [False]
+    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
+    f = open(log, 'rb')
+    try:
+        t0 = time.time()
+        while not stop[0]:
+            data = f.read()
+            if data:
+                scr.feed(data); last_data = time.time()
+            if scr.frame != seen_frame and time.time() - last_data > 0.12:
+                seen_frame = scr.frame
+                items = targets(scr, names, hidden, shown, resolved)
+                if a.print:
+                    print_items(items); break
+                placed = plan(scr, items)
+                out, drawn = render(scr, placed, drawn)
+                with open(tty, 'w') as t:
+                    t.write(out)
+                if a.once:
+                    print(f'labelled {len(placed)} of {len(items)} interesting cells', file=sys.stderr)
+                    break
+            now = time.time()
+            if a.farlook and not (a.once or a.print) and now - last_data > a.idle and now - last_look > a.idle:
+                todo = [it for it in items if it['shared'] and it['key'] not in resolved]
+                hero = hero_pos(scr)
+                if todo and hero:
+                    it = todo[0]
+                    resolved[it['key']] = farlook(a.target, hero, (it["r"], it["c"]), say)  # None: tried, keep generic
+                    last_look = time.time()
+            if (a.once or a.print) and time.time() - t0 > 8:
+                sys.exit('no vt_tiledata frame seen - is the game in tty mode with vt_tiledata on?')
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not a.once and drawn:                      # watch mode: wipe labels on exit
+            out, _ = render(scr, [], drawn)
+            with open(tty, 'w') as t:
+                t.write(out)
+        tmux('pipe-pane', '-t', a.target)             # stop recording
+        f.close()
+        os.unlink(log)
+
+
+if __name__ == '__main__':
+    main()
