@@ -41,7 +41,8 @@ Toggle while running: in the game press "/", then "?", and type an exact name ("
 "* corpse", "*"): every such lookup flips whether it is labeled. A pattern flips all names it
 matches together: if any of them is labeled (those on the map first) they all get hidden,
 otherwise shown. The latest toggle wins where several apply. A note shows on the pane's last
-row for 5 seconds.
+row for 5 seconds. With --prefix-toggle only lookups starting with "-" (hide) or "+" (show)
+act ("-lichen", "+*potion*"), and a plain lookup is just an encyclopedia lookup.
 Toggles last until the watcher stops.
 At most 4 labels per room (--max-per-room), picked in the order creatures > terrain > objects,
 one per description; farlook (;) in the game shows the rest. No labels during #terrain.
@@ -536,6 +537,8 @@ def main():
     ap.add_argument('--verbose', action='store_true', help='log farlook activity to stderr')
     ap.add_argument('--max-per-room', type=int, default=MAX_PER_ROOM, metavar='N',
                     help=f'at most N labels per room, creatures > terrain > objects (default {MAX_PER_ROOM}, 0: no limit)')
+    ap.add_argument('--prefix-toggle', action='store_true',
+                    help='in-game "/ ?" lookups act only with a "-" (hide) or "+" (show) prefix, instead of toggling')
     ap.add_argument('--no-default-hide', action='store_true',
                     help=f'do not hide the default categories ({",".join(DEFAULT_HIDDEN)})')
     ap.epilog = 'categories: ' + ', '.join(CATEGORIES) + ', all.  default hidden: ' + ', '.join(DEFAULT_HIDDEN)
@@ -579,7 +582,11 @@ def main():
             if data:
                 scr.feed(data); last_data = time.time()
             for w in scr.lookups:                        # every "/ ?" lookup flips that name or category
-                w = w.strip().lower()
+                w, want = w.strip().lower(), None            # want: None flips, True/False sets
+                if a.prefix_toggle:                          # only "+name" shows, "-name" hides
+                    if len(w) < 2 or w[0] not in '+-':
+                        continue                             # a plain lookup only reads the encyclopedia
+                    want, w = w[0] == '+', w[1:].strip()
                 if not w:
                     continue
                 if '*' in w:                             # pattern: flip every matching name together
@@ -591,9 +598,9 @@ def main():
                         notice, notice_until = f' nhlabel: nothing matches {w} ', time.time() + 5
                         say(notice.strip()); seen_frame = None
                         continue
-                    now_shown = not any(wanted(it, hidden, shown, over) for it in seen)
+                    now_shown = not any(wanted(it, hidden, shown, over) for it in seen) if want is None else want
                 else:
-                    now_shown = not wanted(probe(w, names), hidden, shown, over)
+                    now_shown = not wanted(probe(w, names), hidden, shown, over) if want is None else want
                 over.pop(w, None); over[w] = now_shown
                 notice, notice_until = f' nhlabel: {w} {"shown" if now_shown else "hidden"} ', time.time() + 5
                 say(notice.strip()); seen_frame = None    # relabel on the next quiet moment
