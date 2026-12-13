@@ -40,7 +40,7 @@ Toggle while running: in the game press "/", then "?", and type an exact name ("
 "large box"), a category ("monster", "gold") or a name pattern with "*" ("*potion*",
 "* corpse", "*"): every such lookup flips whether it is labeled. A pattern flips all names it
 matches together: if any of them is labeled (those on the map first) they all get hidden,
-otherwise shown. The latest toggle wins where several apply. A note shows on the pane's last
+otherwise shown. "default" flips everything hidden by default and by --hide the same way. The latest toggle wins where several apply. A note shows on the pane's last
 row for 5 seconds. With --prefix-toggle only lookups starting with "-" (hide) or "+" (show)
 act ("-lichen", "+*potion*"), and a plain lookup is just an encyclopedia lookup.
 Toggles last until the watcher stops.
@@ -239,6 +239,7 @@ DEFAULT_HIDDEN = ['doorway', 'door', 'you', 'pet', 'staircase', 'gold', 'boulder
 PRIORITY = {'you': 0, 'pet': 0, 'monster': 0, 'door': 1, 'doorway': 1, 'staircase': 1, 'altar': 1,
             'fountain': 1, 'trap': 1, 'feature': 1, 'object': 2, 'gold': 2}
 MAX_PER_ROOM = 4
+DEFAULT_KEY = 'default'                                # lookup word for everything hidden by default/--hide
 FEATURE_CATS = [('doorway', r'^doorway$|broken door|no door'), ('door', r'\bdoor\b'),
                 ('staircase', r'staircase|ladder'), ('altar', r'altar'),
                 ('fountain', r'fountain|sink|throne|grave'),
@@ -256,13 +257,15 @@ def category(name, kind, fl):
 
 
 def wanted(it, hidden, shown, over=None):
-    """Runtime toggles (over: exact name, category or '*' name pattern -> shown?) first, the
-    latest that applies winning; then category or name-substring rules, --show beating --hide."""
-    for k in reversed(over or {}):
-        if k == it['cat'] or (it['name'] and (k == it['name'] or ('*' in k and fnmatch.fnmatchcase(it['name'], k)))):
-            return over[k]
+    """Runtime toggles (over: exact name, category, '*' name pattern or 'default' -> shown?)
+    first, the latest that applies winning; then category or name-substring rules, --show
+    beating --hide. 'default' stands for everything the --hide rules (and defaults) hide."""
     def hit(rules):
         return any(x == it['cat'] or (x not in CATEGORIES and x in it['desc'].lower()) for x in rules)
+    for k in reversed(over or {}):
+        if k == it['cat'] or (k == DEFAULT_KEY and hit(hidden)) or \
+           (it['name'] and (k == it['name'] or ('*' in k and fnmatch.fnmatchcase(it['name'], k)))):
+            return over[k]
     return hit(shown) or not hit(hidden)
 
 
@@ -589,11 +592,16 @@ def main():
                     want, w = w[0] == '+', w[1:].strip()
                 if not w:
                     continue
-                if '*' in w:                             # pattern: flip every matching name together
-                    seen = [it for it in targets(scr, names) if fnmatch.fnmatchcase(it['name'], w)]
-                    if not seen:
-                        seen = [probe(n.lower(), names) for n in {n for n, _ in names.values()}
-                                if fnmatch.fnmatchcase(n.lower(), w)]
+                if w == DEFAULT_KEY or '*' in w:         # group: flip every member together
+                    if w == DEFAULT_KEY:                     # what the default/--hide rules hide
+                        seen = [it for it in targets(scr, names) if not wanted(it, hidden, ())]
+                        if not seen:
+                            seen = [probe(x, names) for x in hidden]
+                    else:
+                        seen = [it for it in targets(scr, names) if fnmatch.fnmatchcase(it['name'], w)]
+                        if not seen:
+                            seen = [probe(n.lower(), names) for n in {n for n, _ in names.values()}
+                                    if fnmatch.fnmatchcase(n.lower(), w)]
                     if not seen:
                         notice, notice_until = f' nhlabel: nothing matches {w} ', time.time() + 5
                         say(notice.strip()); seen_frame = None
