@@ -36,15 +36,17 @@ Answers are cached per level and square.
 Categories: you, pet, monster, object, gold (gold pieces), door, doorway, staircase, altar,
 fountain, trap, feature (anything else), or 'all'.
 Hidden by default: doorway, door, you, pet, staircase, gold.
-Toggle while running: in the game press "/", then "?", and type "-" or "+" and an exact name
-("-lichen", "+large box") or a category ("-monster", "+gold"): "-" hides it, "+" shows it
-(a name beats its category). A note shows on the pane's last row for 5 seconds; the game just
-answers that it has no information. A plain name is an ordinary encyclopedia lookup.
+Toggle while running: in the game press "/", then "?", and type an exact name ("lichen",
+"large box"), a category ("monster", "gold") or a name pattern with "*" ("*potion*",
+"* corpse", "*"): every such lookup flips whether it is labeled. A pattern flips all names it
+matches together: if any of them is labeled (those on the map first) they all get hidden,
+otherwise shown. The latest toggle wins where several apply. A note shows on the pane's last
+row for 5 seconds.
 Toggles last until the watcher stops.
 At most 4 labels per room (--max-per-room), picked in the order creatures > terrain > objects,
 one per description; farlook (;) in the game shows the rest. No labels during #terrain.
 """
-import argparse, codecs, os, re, shlex, signal, subprocess, sys, tempfile, time
+import argparse, codecs, fnmatch, os, re, shlex, signal, subprocess, sys, tempfile, time
 
 LST_DEFAULT = os.path.expanduser('~/aur/nethack-git/src/NetHack/util/tilemappings.lst')
 FLAGS = {0x1: 'hero', 0x2: 'corpse', 0x4: 'invisible', 0x8: 'detected', 0x10: 'pet', 0x20: 'ridden',
@@ -231,7 +233,7 @@ class Screen:
 # ---------------------------------------------------------------- what to label
 CATEGORIES = ['you', 'pet', 'monster', 'object', 'gold', 'door', 'doorway', 'staircase',
               'altar', 'fountain', 'trap', 'feature']
-DEFAULT_HIDDEN = ['doorway', 'door', 'you', 'pet', 'staircase', 'gold']
+DEFAULT_HIDDEN = ['doorway', 'door', 'you', 'pet', 'staircase', 'gold', 'boulder', 'fountain']
 # label priority (also the per-room cut-off order): creatures > terrain features > objects
 PRIORITY = {'you': 0, 'pet': 0, 'monster': 0, 'door': 1, 'doorway': 1, 'staircase': 1, 'altar': 1,
             'fountain': 1, 'trap': 1, 'feature': 1, 'object': 2, 'gold': 2}
@@ -253,11 +255,11 @@ def category(name, kind, fl):
 
 
 def wanted(it, hidden, shown, over=None):
-    """Runtime toggles (over: exact name or category -> shown?) first, a name beating a category;
-    then category or name-substring rules, --show beating --hide."""
-    if over:
-        if it['name'] in over: return over[it['name']]
-        if it['cat'] in over: return over[it['cat']]
+    """Runtime toggles (over: exact name, category or '*' name pattern -> shown?) first, the
+    latest that applies winning; then category or name-substring rules, --show beating --hide."""
+    for k in reversed(over or {}):
+        if k == it['cat'] or (it['name'] and (k == it['name'] or ('*' in k and fnmatch.fnmatchcase(it['name'], k)))):
+            return over[k]
     def hit(rules):
         return any(x == it['cat'] or (x not in CATEGORIES and x in it['desc'].lower()) for x in rules)
     return hit(shown) or not hit(hidden)
@@ -279,6 +281,14 @@ def hero_pos(scr):
 
 
 NOT_ROOM = re.compile(r'walls |corridor|door|unexplored|^stone$|solid rock')
+
+
+def probe(w, names):
+    """A stand-in map item for a looked-up word, to ask wanted() whether it is labeled now."""
+    if w in CATEGORIES:
+        return dict(name=None, cat=w, desc='')
+    kind = next((k for n, k in names.values() if n.lower() == w), 'map')
+    return dict(name=w, cat=category(w, kind, 0), desc=w)
 
 
 def room_ids(scr, names):
@@ -568,11 +578,22 @@ def main():
             data = f.read()
             if data:
                 scr.feed(data); last_data = time.time()
-            for w in scr.lookups:                        # "/ ?" + "-name" hides, "+name" shows
+            for w in scr.lookups:                        # every "/ ?" lookup flips that name or category
                 w = w.strip().lower()
-                if len(w) < 2 or w[0] not in '+-':
-                    continue                             # a plain lookup only reads the encyclopedia
-                now_shown, w = w[0] == '+', w[1:].strip()
+                if not w:
+                    continue
+                if '*' in w:                             # pattern: flip every matching name together
+                    seen = [it for it in targets(scr, names) if fnmatch.fnmatchcase(it['name'], w)]
+                    if not seen:
+                        seen = [probe(n.lower(), names) for n in {n for n, _ in names.values()}
+                                if fnmatch.fnmatchcase(n.lower(), w)]
+                    if not seen:
+                        notice, notice_until = f' nhlabel: nothing matches {w} ', time.time() + 5
+                        say(notice.strip()); seen_frame = None
+                        continue
+                    now_shown = not any(wanted(it, hidden, shown, over) for it in seen)
+                else:
+                    now_shown = not wanted(probe(w, names), hidden, shown, over)
                 over.pop(w, None); over[w] = now_shown
                 notice, notice_until = f' nhlabel: {w} {"shown" if now_shown else "hidden"} ', time.time() + 5
                 say(notice.strip()); seen_frame = None    # relabel on the next quiet moment
