@@ -36,6 +36,11 @@ Answers are cached per level and square.
 Categories: you, pet, monster, object, gold (gold pieces), door, doorway, staircase, altar,
 fountain, trap, feature (anything else), or 'all'.
 Hidden by default: doorway, door, you, pet, staircase, gold.
+Toggle while running: in the game press "/", then "?", and type "-" or "+" and an exact name
+("-lichen", "+large box") or a category ("-monster", "+gold"): "-" hides it, "+" shows it
+(a name beats its category). A note shows on the pane's last row for 5 seconds; the game just
+answers that it has no information. A plain name is an ordinary encyclopedia lookup.
+Toggles last until the watcher stops.
 At most 4 labels per room (--max-per-room), picked in the order creatures > terrain > objects,
 one per description; farlook (;) in the game shows the rest. No labels during #terrain.
 """
@@ -51,6 +56,8 @@ BORING = re.compile(r'walls |^stone$|floor of a room|dark part of a room|corrido
 MSG_WIN, MAP_WIN = 1, 3                               # tty's message and map window ids
 CSI = re.compile(r'\x1b\[([0-9;?>!]*)([@-~])')
 CSI_PART = re.compile(r'\x1b\[[0-9;?>!]*\Z')
+LOOKUP_PROMPT = 'Specify what? (type the word)'        # "/" then "?": encyclopedia lookup by name
+LOOKUP = re.compile(r'Specify what\? \(type the word\) ?(.*?)\s*$')
 
 
 # ---------------------------------------------------------------- tile names
@@ -104,6 +111,8 @@ class Screen:
         s.saved = (0, 0, [])
         s.win, s.pending, s.frame, s.skip = None, None, 0, False
         s.msg, s.terrain = '', False                  # recent message text; #terrain view active
+        s.typed, s.asking, s.lookups = '', False, []  # names submitted at the "/ ?" prompt
+        s.cand = None                                 # name seen when the prompt closed, unconfirmed
         s.buf, s.dec = '', codecs.getincrementaldecoder('utf-8')('replace')
 
     def feed(s, data):
@@ -123,6 +132,9 @@ class Screen:
                 s.tile[s.r][s.c], s.pending = s.pending, None
             else:
                 s.tile[s.r][s.c] = None
+        s.typed = (s.typed + ch)[-40:]
+        if s.typed.endswith(LOOKUP_PROMPT):
+            s.asking, s.cand = True, None             # (re)prompted: Escape cleared the line
         if s.win == MSG_WIN:
             s.msg = (s.msg + ch)[-40:]
             if s.msg.endswith('Showing known'):      # "#terrain": "Showing known terrain[, traps...] only..."
@@ -161,8 +173,16 @@ class Screen:
         elif fin == 'z' and p and p[0] == 1 and len(p) > 1:
             if p[1] == 0 and len(p) > 2: s.pending = (p[2], p[3] if len(p) > 3 else 0)
             elif p[1] == 1: s.pending = None
-            elif p[1] == 2 and len(p) > 2: s.win = p[2]
-            elif p[1] == 3: s.frame += 1
+            elif p[1] == 2 and len(p) > 2:
+                if s.asking and s.win == 0 and p[2] != 0:   # prompt window left with a name on it
+                    s.asking = False
+                    m = LOOKUP.search(''.join(s.ch[0]))
+                    s.cand = m.group(1) if m and m.group(1) else None
+                s.win = p[2]
+            elif p[1] == 3:
+                s.frame += 1
+                if s.cand:                                  # not re-prompted: it was Enter
+                    s.lookups.append(s.cand); s.cand = None
 
     def _run(s):
         b, i, n = s.buf, 0, len(s.buf)
@@ -232,8 +252,12 @@ def category(name, kind, fl):
     return 'feature'
 
 
-def wanted(it, hidden, shown):
-    """Category or name-substring rules; --show beats --hide."""
+def wanted(it, hidden, shown, over=None):
+    """Runtime toggles (over: exact name or category -> shown?) first, a name beating a category;
+    then category or name-substring rules, --show beating --hide."""
+    if over:
+        if it['name'] in over: return over[it['name']]
+        if it['cat'] in over: return over[it['cat']]
     def hit(rules):
         return any(x == it['cat'] or (x not in CATEGORIES and x in it['desc'].lower()) for x in rules)
     return hit(shown) or not hit(hidden)
@@ -277,7 +301,7 @@ def room_ids(scr, names):
     return rid
 
 
-def targets(scr, names, hidden=(), shown=(), resolved=None):
+def targets(scr, names, hidden=(), shown=(), resolved=None, over=None):
     out, dlvl, rid = [], screen_dlvl(scr), room_ids(scr, names)
     for r in range(scr.R):
         for c in range(scr.C):
@@ -293,10 +317,10 @@ def targets(scr, names, hidden=(), shown=(), resolved=None):
             rank = PRIORITY[cat]
             extra = [FLAGS[b] for b in (0x4, 0x8, 0x20, 0x80) if fl & b]
             if extra: desc += ' [' + ', '.join(extra) + ']'
-            out.append(dict(r=r, c=c, ch=scr.ch[r][c], at=scr.at[r][c], tile=tile, flags=fl, desc=desc, rank=rank, cat=cat,
+            out.append(dict(r=r, c=c, ch=scr.ch[r][c], at=scr.at[r][c], tile=tile, flags=fl, desc=desc, rank=rank, cat=cat, name=name.lower(),
                             key=key, shared=tile in SHARED_TILES,
                             group=(rid[(r, c)], desc) if (r, c) in rid else None))
-    out = [it for it in out if wanted(it, hidden, shown)]
+    out = [it for it in out if wanted(it, hidden, shown, over)]
     out.sort(key=lambda x: (x['rank'], x['r'], x['c']))
     return out
 
@@ -386,7 +410,7 @@ def cup(r, c): return f'\x1b[{r + 1};{c + 1}H'
 LEADER_BG = '100'                                       # gray background for leaders over corridors
 
 
-def render(scr, placed, prev_cells, keep=frozenset(), floors=frozenset()):
+def render(scr, placed, prev_cells, keep=frozenset(), floors=frozenset(), notice=None):
     """Where a leader crosses terrain it stays visible: on corridors (keep) the leader shows as a
     background color; on other terrain except floor (walls, doors, fountains...) the line has a gap."""
     cells = {}                                           # (r,c) -> text to draw there
@@ -404,6 +428,11 @@ def render(scr, placed, prev_cells, keep=frozenset(), floors=frozenset()):
         lr, l0 = pl['label']
         for k, ch in enumerate(it['desc']):
             cells[(lr, l0 + k)] = f'\x1b[0;30;107m{ch}'   # black on bright white
+    if notice:                                           # toggle feedback on the pane's last row, if blank
+        r = scr.R - 1
+        if len(notice) <= scr.C and all(scr.ch[r][c] == ' ' for c in range(len(notice))):
+            for k, ch in enumerate(notice):
+                cells[(r, k)] = f'\x1b[0;30;43m{ch}'      # black on yellow
     out = [f'\x1b]{MARK_B}\x07', '\x1b7', '\x1b(B\x0f']
     for (r, c) in prev_cells - cells.keys():             # erase stale label cells from the model
         at = scr.at[r][c]
@@ -528,6 +557,7 @@ def main():
 
     drawn, seen_frame, last_data = set(), 0, time.time()
     resolved, items, last_look = {}, [], 0.0           # farlook cache: (dlvl, row, col, tile) -> name
+    over, notice, notice_until = {}, None, 0.0         # runtime toggles from "/ ?" lookups
     say = (lambda m: print(m, file=sys.stderr, flush=True)) if a.verbose else (lambda m: None)
     stop = [False]
     signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
@@ -538,13 +568,24 @@ def main():
             data = f.read()
             if data:
                 scr.feed(data); last_data = time.time()
+            for w in scr.lookups:                        # "/ ?" + "-name" hides, "+name" shows
+                w = w.strip().lower()
+                if len(w) < 2 or w[0] not in '+-':
+                    continue                             # a plain lookup only reads the encyclopedia
+                now_shown, w = w[0] == '+', w[1:].strip()
+                over.pop(w, None); over[w] = now_shown
+                notice, notice_until = f' nhlabel: {w} {"shown" if now_shown else "hidden"} ', time.time() + 5
+                say(notice.strip()); seen_frame = None    # relabel on the next quiet moment
+            scr.lookups.clear()
+            if notice and time.time() > notice_until:
+                notice, seen_frame = None, None
             if scr.frame != seen_frame and time.time() - last_data > 0.12:
                 seen_frame = scr.frame
-                items = targets(scr, names, hidden, shown, resolved)
+                items = targets(scr, names, hidden, shown, resolved, over)
                 if a.print:
                     print_items(items); break
                 placed = [] if scr.terrain else plan(scr, items, solid, max_per_room=a.max_per_room)
-                out, drawn = render(scr, placed, drawn, corridors, floors)
+                out, drawn = render(scr, placed, drawn, corridors, floors, notice)
                 with open(tty, 'w') as t:
                     t.write(out)
                 if a.once:
