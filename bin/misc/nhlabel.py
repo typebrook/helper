@@ -40,7 +40,8 @@ Toggle while running: in the game press "/", then "?", and type an exact name ("
 "large box"), a category ("monster", "gold") or a name pattern with "*" ("*potion*",
 "* corpse", "*"): every such lookup flips whether it is labeled. A pattern flips all names it
 matches together: if any of them is labeled (those on the map first) they all get hidden,
-otherwise shown. "default" flips everything hidden by default and by --hide the same way. The latest toggle wins where several apply. A note shows on the pane's last
+otherwise shown. A lone "*" judges and shows only what is not hidden by default (hiding still
+hides everything). "default" flips everything hidden by default and by --hide the same way. The latest toggle wins where several apply. A note shows on the pane's last
 row for 5 seconds. With --prefix-toggle only lookups starting with "-" (hide) or "+" (show)
 act ("-lichen", "+*potion*"), and a plain lookup is just an encyclopedia lookup.
 Toggles last until the watcher stops.
@@ -265,6 +266,8 @@ def wanted(it, hidden, shown, over=None):
     for k in reversed(over or {}):
         if k == it['cat'] or (k == DEFAULT_KEY and hit(hidden)) or \
            (it['name'] and (k == it['name'] or ('*' in k and fnmatch.fnmatchcase(it['name'], k)))):
+            if k == '*' and over[k] and hit(hidden):
+                continue                                 # "*" turned on leaves the default-hidden alone
             return over[k]
     return hit(shown) or not hit(hidden)
 
@@ -598,10 +601,11 @@ def main():
                         if not seen:
                             seen = [probe(x, names) for x in hidden]
                     else:
-                        seen = [it for it in targets(scr, names) if fnmatch.fnmatchcase(it['name'], w)]
+                        plain = (lambda it: wanted(it, hidden, ())) if w == '*' else (lambda it: True)
+                        seen = [it for it in targets(scr, names) if fnmatch.fnmatchcase(it['name'], w) and plain(it)]
                         if not seen:
-                            seen = [probe(n.lower(), names) for n in {n for n, _ in names.values()}
-                                    if fnmatch.fnmatchcase(n.lower(), w)]
+                            seen = [it for it in (probe(n.lower(), names) for n in {n for n, _ in names.values()}
+                                                  if fnmatch.fnmatchcase(n.lower(), w)) if plain(it)]
                     if not seen:
                         notice, notice_until = f' nhlabel: nothing matches {w} ', time.time() + 5
                         say(notice.strip()); seen_frame = None
