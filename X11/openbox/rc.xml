@@ -505,7 +505,7 @@
     </keybind>
     <keybind key="W-5">
       <action name="Execute">
-        <command>bash -c 'cd ~/d/; sleep 3; maim $(date +%Y%m%d.%H%M%S.png) &amp;&amp; notify-send "screenshot saved"'</command>
+        <command>bash -c 'cd ~/d/; sleep 3; maim $(date	+%Y%m%d.%H%M%S.png) &amp;&amp; notify-send "screenshot saved"'</command>
       </action>
     </keybind>
     <keybind key="W-s">
@@ -649,7 +649,7 @@
     <keybind key="A-F2">
       <action name="Execute">
         <!-- <command>env ROFI_PLUGIN_PATH=/home/pham/.local/lib/rofi rofi -show json-dict -sort -sorting-method normal</command> -->
-        <command>rofi-dict</command>
+        <command>/home/pham/.local/bin/rofi-dict</command>
       </action>
     </keybind>
     <keybind key="W-n">
@@ -691,7 +691,7 @@
           sh -c '
             xdotool search --name "@Mutt" windowactivate || 
             {
-              alacritty --title @Mutt --working-directory ~/Downloads -e mutt;
+          alacritty --title @Mutt --working-directory ~/Downloads -e bash -c "mbsync topo-fetch &amp;&gt;/dev/null &amp; mutt";
               mbsync topo; notify-send -t 8000 "mbsync $?";
             }
           '
