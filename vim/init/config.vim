@@ -206,15 +206,17 @@ augroup InitFileTypes
   " }}}
   " Makefile {{{
 
-  " Fold each target, together with the comments (and .PHONY) right above it
+  " Fold each target, together with all non-empty lines right above it
   au FileType make call InitMakefile()
   function! InitMakefile()
     setlocal foldexpr=MakefileLevel() foldmethod=expr foldtext=MakefileFoldText()
   endfunc
 
-  " Header lines: comments or .PHONY declarations above a target
+  " Header lines: any non-empty, non-recipe line that is not itself a target
+  " (comments, .PHONY, variables, ...). Folded only when a target follows.
   function! s:IsMakeHeader(line)
-    return a:line =~ '^\(#\|\.PHONY\>\)'
+    if a:line !~ '\S' || a:line =~ '^\t' | return 0 | endif
+    return a:line =~ '^\(#\|\.PHONY\>\)' || !s:IsMakeTarget(a:line)
   endfunc
 
   " Target line: 'name:' or 'name::', but not 'VAR := value' or 'VAR = a:b'
