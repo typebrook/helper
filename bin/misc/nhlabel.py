@@ -26,6 +26,12 @@ Usage
   nhlabel.py --hide object,lichen   hide whole categories or anything whose name contains a word
   nhlabel.py --no-default-hide      label everything (you, pet, doorways and stairs included)
   nhlabel.py --farlook              also name corpses ("gnome corpse") by farlooking them
+  nhlabel.py --fetch-lst [REF]      first build tilemappings.lst from github.com/NetHack/NetHack
+                                    (default branch, or a branch/tag/commit), then run as usual
+
+Tile names come from tilemappings.lst, which must match the game's build. Without --lst the
+script uses LST_DEFAULT if it exists, else the one --fetch-lst left in ~/.cache/nhlabel/.
+--fetch-lst needs git, make and a C compiler; it builds only util/tilemap, not the game.
 
 --farlook (opt-in) TYPES INTO THE GAME: after --idle seconds with no game output it sends
 ';' + cursor keys + '.' for one unnamed corpse (or other shared tile) and reads the answer.
@@ -51,6 +57,9 @@ one per description; farlook (;) in the game shows the rest. No labels during #t
 import argparse, codecs, fnmatch, os, re, shlex, signal, subprocess, sys, tempfile, time
 
 LST_DEFAULT = os.path.expanduser('~/aur/nethack-git/src/NetHack/util/tilemappings.lst')
+CACHE_DIR = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'nhlabel')
+LST_CACHED = os.path.join(CACHE_DIR, 'tilemappings.lst')
+NETHACK_GIT = 'https://github.com/NetHack/NetHack.git'
 FLAGS = {0x1: 'hero', 0x2: 'corpse', 0x4: 'invisible', 0x8: 'detected', 0x10: 'pet', 0x20: 'ridden',
          0x40: 'statue', 0x80: 'pile', 0x100: 'lava', 0x200: 'ice/sink', 0x400: 'unlit',
          0x800: 'unexplored', 0x1000: 'male', 0x2000: 'female', 0x4000: 'badcoord'}
@@ -101,6 +110,40 @@ def load_tiles(path):
             SHARED_TILES.add(tile)
         names[tile] = (name, kind)
     return names
+
+
+def fetch_lst(dest, ref=None):
+    """Shallow-fetch NetHack (ref: branch, tag or commit; None: default branch) into the cache,
+    build only util/tilemap and run it, which writes util/tilemappings.lst; copy that to dest."""
+    src = os.path.join(CACHE_DIR, 'NetHack')
+    def run(*cmd, cwd=src):
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        if p.returncode:
+            sys.exit(f'nhlabel: {" ".join(cmd)} failed:\n' + '\n'.join((p.stdout + p.stderr).splitlines()[-15:]))
+        return p.stdout.strip()
+    os.makedirs(src, exist_ok=True)
+    if not os.path.isdir(os.path.join(src, '.git')):
+        run('git', 'init', '-q'); run('git', 'remote', 'add', 'origin', NETHACK_GIT)
+    print(f'nhlabel: fetching {NETHACK_GIT} {ref or "(default branch)"}', file=sys.stderr)
+    run('git', 'fetch', '-q', '--depth', '1', 'origin', ref or 'HEAD')
+    run('git', 'checkout', '-q', '--force', 'FETCH_HEAD')
+    run('git', 'clean', '-q', '-fdx')                 # stale Makefiles from an older version
+    rev = run('git', 'log', '-1', '--format=%h %cs %s')
+    hint = 'macOS' if sys.platform == 'darwin' else 'linux'
+    hints = sorted((h for h in os.listdir(os.path.join(src, 'sys/unix/hints'))
+                    if re.fullmatch(hint + r'\.\d+', h)), key=lambda h: int(h.split('.')[1]))
+    if not hints:
+        sys.exit(f'nhlabel: no sys/unix/hints/{hint}.<version> in NetHack {rev}')
+    print(f'nhlabel: building util/tilemap of NetHack {rev} ({hints[-1]})', file=sys.stderr)
+    run('sh', 'setup.sh', f'hints/{hints[-1]}', cwd=os.path.join(src, 'sys/unix'))
+    run('make', '-C', 'util', 'tilemap')
+    run('./tilemap', cwd=os.path.join(src, 'util'))
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    tmp = dest + '.tmp'
+    with open(os.path.join(src, 'util', 'tilemappings.lst'), 'rb') as i, open(tmp, 'wb') as o:
+        o.write(i.read())
+    os.replace(tmp, dest)
+    print(f'nhlabel: wrote {dest}', file=sys.stderr)
 
 
 # ---------------------------------------------------------------- terminal model
@@ -526,7 +569,11 @@ def print_items(items):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('-t', '--target', default=':2', help='tmux pane running tty NetHack (default :2)')
-    ap.add_argument('--lst', default=LST_DEFAULT, help='tilemappings.lst from a matching NetHack build')
+    ap.add_argument('--lst', help=f'tilemappings.lst from a matching NetHack build (default: {LST_DEFAULT} '
+                                  f'if it exists, else {LST_CACHED})')
+    ap.add_argument('--fetch-lst', nargs='?', const='', metavar='REF',
+                    help=f'build tilemappings.lst from {NETHACK_GIT} at REF (default branch if omitted) '
+                         'into --lst or the cache, then continue')
     ap.add_argument('--once', action='store_true', help='draw labels once and exit')
     ap.add_argument('--print', action='store_true', help='list labelled cells, draw nothing')
     ap.add_argument('--replay', metavar='LOG', help='read a raw log instead of a live pane (implies --print)')
@@ -554,6 +601,13 @@ def main():
     shown = split(a.show)
     if 'all' in shown: shown = list(CATEGORIES)
     if 'all' in hidden: hidden = list(CATEGORIES)
+    if a.fetch_lst is not None:
+        a.lst = a.lst or LST_CACHED
+        fetch_lst(a.lst, a.fetch_lst or None)
+    a.lst = a.lst or (LST_DEFAULT if os.path.exists(LST_DEFAULT) else LST_CACHED)
+    if not os.path.exists(a.lst):
+        sys.exit(f'nhlabel: {a.lst} not found. Point --lst at the tilemappings.lst of the running '
+                 'NetHack build, or run with --fetch-lst [REF] to build one from upstream.')
     names = load_tiles(a.lst)
     corridors = frozenset(t for t, (n, _k) in names.items() if 'corridor' in n)
     floors = frozenset(t for t, (n, _k) in names.items() if n in ('floor of a room', 'dark part of a room'))
