@@ -11,8 +11,9 @@
 #   SMTP_SERVER     server for smtp(1) (default: smtp+notls://127.0.0.1:2525)
 #   MAIL_FROM       sender address (default: rss@nippper.com)
 #   MAIL_TO         recipient address (default: $USER@localhost)
-#   MAILDIR_TARGET  maildir where SMTP_SERVER delivers MAIL_TO, used by -r to
-#                   remove earlier copies (default: ~/Maildir/INBOX)
+#   MAILDIR_TARGET  if set, write messages directly into this maildir instead of
+#                   sending them to SMTP_SERVER. Also where -r removes earlier
+#                   copies (default: ~/Maildir/INBOX, where SMTP_SERVER delivers)
 #   IMG_MAX         max width/height of images in px (default: 1000)
 # State:
 #   $XDG_STATE_HOME/nippper/seen  delivered item IDs, one per line.
@@ -26,6 +27,7 @@ FEED=https://nippper.com/feed/
 SMTP_SERVER=${SMTP_SERVER:-smtp+notls://127.0.0.1:2525}
 MAIL_FROM=${MAIL_FROM:-rss@nippper.com}
 MAIL_TO=${MAIL_TO:-$USER@localhost}
+DIRECT=${MAILDIR_TARGET:+1}  # write into maildir, skip SMTP
 MAILDIR_TARGET=${MAILDIR_TARGET:-$HOME/Maildir/INBOX}
 STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/nippper
 SEEN=$STATE_DIR/seen
@@ -240,9 +242,22 @@ deliver() { # id link title date creator prev
     fi
   done <"$dir/images.tsv"
 
-  compose "$dir" "$id" "$link" "$title" "$date" "$prev" \
-    | smtp -s "$SMTP_SERVER" -F "$MAIL_FROM" "$MAIL_TO" || return 1
+  if [ -n "$DIRECT" ]; then
+    compose "$dir" "$id" "$link" "$title" "$date" "$prev" | maildir_put || return 1
+  else
+    compose "$dir" "$id" "$link" "$title" "$date" "$prev" \
+      | smtp -s "$SMTP_SERVER" -F "$MAIL_FROM" "$MAIL_TO" || return 1
+  fi
   echo "delivered: $id $title"
+}
+
+# write message from stdin into MAILDIR_TARGET: tmp/ first, then rename into new/
+maildir_put() {
+  local name tmp
+  mkdir -p "$MAILDIR_TARGET"/{tmp,new,cur}
+  name=$(date +%s).M$(date +%N | cut -c1-6)P$$Q$RANDOM.$(hostname)
+  tmp=$MAILDIR_TARGET/tmp/$name
+  cat >"$tmp" && mv "$tmp" "$MAILDIR_TARGET/new/$name" || { rm -f "$tmp"; return 1; }
 }
 
 # print message: multipart/related with HTML body and cid: images
