@@ -669,7 +669,7 @@
       <action name="Execute">
         <command>
           sh -c '
-            xdotool search --name "@Audio" windowactivate || alacritty --title @Audio -e pulsemixer;
+            xdotool search --name "Audio" windowactivate || alacritty --title @Audio -e pulsemixer;
           '
         </command>
       </action>
