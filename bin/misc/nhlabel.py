@@ -53,8 +53,20 @@ act ("-lichen", "+*potion*"), and a plain lookup is just an encyclopedia lookup.
 Toggles last until the watcher stops.
 At most 4 labels per room (--max-per-room), picked in the order creatures > terrain > objects,
 one per description; farlook (;) in the game shows the rest. No labels during #terrain.
+
+Sound (opt-in, --sound or --sound-dir): with OPTIONS=vt_sounddata, a game built with USER_SOUNDS
+and TTY_SOUND_ESCCODES sends ESC[1;4;<index>[;<volume>]z for every SOUND=MESG mapping that has
+an index. The code carries only the index, so the file comes from the SOUND= lines of
+--sound-rc (default: the @file or path in $NETHACKOPTIONS, else ~/.nethackrc), looked up in
+--sound-dir (default: the rc's SOUNDDIR, else the rc's directory). A missing "thud.wav" also
+matches thud.<any ext> or one of thud_1.ogg, thud_2.ogg... picked at random (sound packs often
+ship variations); an index with no SOUND= line plays <index>.<ext> if one exists. Playback is
+mpv, else pw-play, paplay or ffplay (--sound-player), at the code's volume (0-100).
+  nhlabel.py --sound-dir ~/sounds         labels and sound
+  nhlabel.py --sound --no-labels          sound only (vt_tiledata not needed)
+  nhlabel.py --replay raw.log --sound     also list the sound codes in the log and their files
 """
-import argparse, codecs, fnmatch, os, re, shlex, signal, subprocess, sys, tempfile, time
+import argparse, codecs, fnmatch, glob, os, random, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 LST_DEFAULT = os.path.expanduser('~/aur/nethack-git/src/NetHack/util/tilemappings.lst')
 CACHE_DIR = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'nhlabel')
@@ -160,6 +172,7 @@ class Screen:
         s.msg, s.terrain = '', False                  # recent message text; #terrain view active
         s.typed, s.asking, s.lookups = '', False, []  # names submitted at the "/ ?" prompt
         s.cand = None                                 # name seen when the prompt closed, unconfirmed
+        s.sounds = []                                 # (index, volume or None) from vt_sounddata codes
         s.buf, s.dec = '', codecs.getincrementaldecoder('utf-8')('replace')
 
     def feed(s, data):
@@ -230,6 +243,8 @@ class Screen:
                 s.frame += 1
                 if s.cand:                                  # not re-prompted: it was Enter
                     s.lookups.append(s.cand); s.cand = None
+            elif p[1] == 4 and len(p) > 2:                  # vt_sounddata: ESC[1;4;idx[;volume]z
+                s.sounds.append((p[2], p[3] if len(p) > 3 else None))
 
     def _run(s):
         b, i, n = s.buf, 0, len(s.buf)
@@ -503,6 +518,102 @@ def render(scr, placed, prev_cells, keep=frozenset(), floors=frozenset(), notice
     return ''.join(out), set(cells)
 
 
+# ---------------------------------------------------------------- sound
+SOUND_LINE = re.compile(r'^\s*SOUND\s*=\s*MESG(?:\s+[^"\s]+)?\s+"([^"]*)"\s+"([^"]*)"\s+(-?\d+)(?:\s+(-?\d+))?',
+                        re.I)
+SOUNDDIR_LINE = re.compile(r'^\s*SOUNDDIR\s*=\s*(.+?)\s*$', re.I)
+AUDIO_EXT = ('.ogg', '.oga', '.opus', '.wav', '.flac', '.mp3', '.m4a')
+
+
+def default_sound_rc():
+    """The config file the game reads: NETHACKOPTIONS='@file' or a path, else ~/.nethackrc."""
+    env = os.environ.get('NETHACKOPTIONS', '')
+    if env.startswith('@'): return os.path.expanduser(env[1:])
+    if env.startswith(('/', '~')): return os.path.expanduser(env)
+    return os.path.expanduser('~/.nethackrc')
+
+
+def read_sound_rc(path):
+    """-> ({index: (filename, pattern)}, SOUNDDIR or None) from the rc's SOUND=MESG lines."""
+    table, sounddir = {}, None
+    with open(path, errors='replace') as f:
+        for line in f:
+            m = SOUND_LINE.match(line)
+            if m and m.group(4) is not None and int(m.group(4)) >= 0:
+                table[int(m.group(4))] = (m.group(2), m.group(1))
+            m = SOUNDDIR_LINE.match(line)
+            if m: sounddir = os.path.expanduser(m.group(1))
+    return table, sounddir
+
+
+def sound_candidates(sdir, idx, table):
+    """Files that can stand for sound index idx: the rc's file, the same name with another
+    extension, numbered variations name_N.ext, or <idx>.ext when the rc has no such index."""
+    name = table[idx][0] if idx in table else str(idx)
+    path = name if os.path.isabs(name) else os.path.join(sdir, name)
+    if os.path.isfile(path): return [path]
+    stem = os.path.splitext(path)[0]
+    audio = lambda ps: sorted(p for p in ps if os.path.splitext(p)[1].lower() in AUDIO_EXT and os.path.isfile(p))
+    esc = glob.escape(stem)
+    return audio(glob.glob(esc + '.*')) or \
+        audio(p for p in glob.glob(esc + '_*') if re.fullmatch(r'_\d+', os.path.splitext(p)[0][len(stem):]))
+
+
+PLAYERS = {   # command for (file, volume 0-100)
+    'mpv': lambda f, v: ['mpv', '--no-video', '--no-terminal', '--really-quiet', f'--volume={v}', '--', f],
+    'pw-play': lambda f, v: ['pw-play', f'--volume={v / 100:.2f}', f],
+    'paplay': lambda f, v: ['paplay', f'--volume={round(v * 655.36)}', f],
+    'ffplay': lambda f, v: ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet', '-volume', str(v), f],
+}
+
+
+class SoundPlayer:
+    def __init__(s, sdir, table, player=None, log=lambda m: None):
+        s.dir, s.table, s.log, s.kids = sdir, table, log, []
+        s.player = player or next((p for p in PLAYERS if shutil.which(p)), None)
+        if not s.player:
+            sys.exit('nhlabel: no audio player found (mpv, pw-play, paplay or ffplay); see --sound-player')
+        if s.player not in PLAYERS and not shutil.which(shlex.split(s.player)[0]):
+            sys.exit(f'nhlabel: --sound-player {s.player!r} not found')
+
+    def resolve(s, idx):
+        files = sound_candidates(s.dir, idx, s.table)
+        return random.choice(files) if files else None
+
+    def play(s, idx, vol):
+        s.kids = [k for k in s.kids if k.poll() is None]  # reap finished players
+        f = s.resolve(idx)
+        vol = 100 if vol is None else max(0, min(100, vol))
+        if not f:
+            s.log(f'sound {idx}: no file for it in {s.dir}'); return
+        if s.player in PLAYERS:
+            cmd = PLAYERS[s.player](f, vol)
+        else:                                          # custom: {file} {volume} placeholders, else append file
+            parts = shlex.split(s.player)
+            cmd = [x.replace('{file}', f).replace('{volume}', str(vol)) for x in parts]
+            if not any('{file}' in x for x in parts): cmd.append(f)
+        s.log(f'sound {idx} vol {vol}: {f}')
+        try:
+            s.kids.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, start_new_session=True))
+        except OSError as e:
+            s.log(f'sound {idx}: {e}')
+
+
+def setup_sound(a, say):
+    rc = os.path.expanduser(a.sound_rc or default_sound_rc())
+    table, sounddir = ({}, None)
+    if os.path.exists(rc):
+        table, sounddir = read_sound_rc(rc)
+    elif a.sound_rc:
+        sys.exit(f'nhlabel: --sound-rc {rc} not found')
+    sdir = os.path.expanduser(a.sound_dir or sounddir or os.path.dirname(os.path.abspath(rc)))
+    if not os.path.isdir(sdir):
+        sys.exit(f'nhlabel: sound directory {sdir} not found')
+    say(f'sound: {len(table)} indexed SOUND= lines in {rc}, files from {sdir}')
+    return SoundPlayer(sdir, table, a.sound_player, say)
+
+
 # ---------------------------------------------------------------- main
 def tmux(*args):
     return subprocess.run(['tmux', *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -594,6 +705,18 @@ def main():
                     help='in-game "/ ?" lookups act only with a "-" (hide) or "+" (show) prefix, instead of toggling')
     ap.add_argument('--no-default-hide', action='store_true',
                     help=f'do not hide the default categories ({",".join(DEFAULT_HIDDEN)})')
+    ap.add_argument('--sound', action='store_true',
+                    help='play the sounds the game sends as vt_sounddata codes (ESC[1;4;idx;vol z)')
+    ap.add_argument('--sound-dir', metavar='DIR',
+                    help="sound files directory (implies --sound; default: the rc's SOUNDDIR, else the rc's folder)")
+    ap.add_argument('--sound-rc', metavar='FILE',
+                    help='config whose indexed SOUND=MESG lines map index to file (implies --sound; '
+                         'default: @file in $NETHACKOPTIONS, else ~/.nethackrc)')
+    ap.add_argument('--sound-player', metavar='CMD',
+                    help=f'{", ".join(PLAYERS)} (default: the first one installed), or a command line '
+                         'with {file} and {volume} (0-100) placeholders')
+    ap.add_argument('--no-labels', action='store_true',
+                    help='draw no labels (with --sound: sound only, vt_tiledata not needed)')
     ap.epilog = 'categories: ' + ', '.join(CATEGORIES) + ', all.  default hidden: ' + ', '.join(DEFAULT_HIDDEN)
     a = ap.parse_args()
     split = lambda v: [x.strip().lower() for x in v.split(',') if x.strip()]
@@ -601,14 +724,24 @@ def main():
     shown = split(a.show)
     if 'all' in shown: shown = list(CATEGORIES)
     if 'all' in hidden: hidden = list(CATEGORIES)
+    a.sound = a.sound or bool(a.sound_dir or a.sound_rc or a.sound_player)
+    if a.no_labels and not a.sound and not a.replay:
+        sys.exit('nhlabel: --no-labels without --sound leaves nothing to do')
+    say = (lambda m: print(m, file=sys.stderr, flush=True)) if a.verbose else (lambda m: None)
+    player = setup_sound(a, say) if a.sound else None
+    if a.no_labels and not a.fetch_lst:
+        names = {}
+    else:
+        names = None
     if a.fetch_lst is not None:
         a.lst = a.lst or LST_CACHED
         fetch_lst(a.lst, a.fetch_lst or None)
     a.lst = a.lst or (LST_DEFAULT if os.path.exists(LST_DEFAULT) else LST_CACHED)
-    if not os.path.exists(a.lst):
+    if names is None and not os.path.exists(a.lst):
         sys.exit(f'nhlabel: {a.lst} not found. Point --lst at the tilemappings.lst of the running '
                  'NetHack build, or run with --fetch-lst [REF] to build one from upstream.')
-    names = load_tiles(a.lst)
+    if names is None:
+        names = load_tiles(a.lst)
     corridors = frozenset(t for t, (n, _k) in names.items() if 'corridor' in n)
     floors = frozenset(t for t, (n, _k) in names.items() if n in ('floor of a room', 'dark part of a room'))
     solid = frozenset(t for t, (n, k) in names.items()                   # creatures and objects
@@ -617,7 +750,13 @@ def main():
     if a.replay:
         scr = Screen(60, 250)
         scr.feed(open(a.replay, 'rb').read())
-        print_items(targets(scr, names, hidden, shown))
+        if not a.no_labels:
+            print_items(targets(scr, names, hidden, shown))
+        for idx, vol in scr.sounds if player else ():
+            files = sound_candidates(player.dir, idx, player.table)
+            what = player.table.get(idx, (f'{idx}.*', None))
+            print(f"sound {idx:3}  volume {'-' if vol is None else vol:>3}  "
+                  f"{what[0]}{f' ({what[1]!r})' if what[1] else ''}  ->  {', '.join(files) or 'NO FILE'}")
         return
 
     w, h, tty = tmux('display', '-p', '-t', a.target, '#{pane_width} #{pane_height} #{pane_tty}').split()
@@ -625,13 +764,12 @@ def main():
     log = a.log or os.path.join(tempfile.gettempdir(), f'nhlabel-{os.getuid()}-{re.sub(r"\W", "_", a.target)}.log')
     open(log, 'w').close()
     tmux('pipe-pane', '-t', a.target, f'cat >> {shlex.quote(log)}')
-    if not a.no_redraw:
+    if not a.no_redraw and not a.no_labels:
         tmux('send-keys', '-t', a.target, 'C-r')
 
     drawn, seen_frame, last_data = set(), 0, time.time()
     resolved, items, last_look = {}, [], 0.0           # farlook cache: (dlvl, row, col, tile) -> name
     over, notice, notice_until = {}, None, 0.0         # runtime toggles from "/ ?" lookups
-    say = (lambda m: print(m, file=sys.stderr, flush=True)) if a.verbose else (lambda m: None)
     stop = [False]
     signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__(0, True))
     f = open(log, 'rb')
@@ -641,6 +779,9 @@ def main():
             data = f.read()
             if data:
                 scr.feed(data); last_data = time.time()
+            for idx, vol in scr.sounds:
+                if player: player.play(idx, vol)
+            scr.sounds.clear()
             for w in scr.lookups:                        # every "/ ?" lookup flips that name or category
                 w, want = w.strip().lower(), None            # want: None flips, True/False sets
                 if a.prefix_toggle:                          # only "+name" shows, "-name" hides
@@ -673,7 +814,7 @@ def main():
             scr.lookups.clear()
             if notice and time.time() > notice_until:
                 notice, seen_frame = None, None
-            if scr.frame != seen_frame and time.time() - last_data > 0.12:
+            if not a.no_labels and scr.frame != seen_frame and time.time() - last_data > 0.12:
                 seen_frame = scr.frame
                 items = targets(scr, names, hidden, shown, resolved, over)
                 if a.print:
@@ -686,7 +827,7 @@ def main():
                     print(f'labelled {len(placed)} of {len(items)} interesting cells', file=sys.stderr)
                     break
             now = time.time()
-            if a.farlook and not (a.once or a.print or scr.terrain) \
+            if a.farlook and not a.no_labels and not (a.once or a.print or scr.terrain) \
                     and now - last_data > a.idle and now - last_look > a.idle:
                 todo = [it for it in items if it['shared'] and it['key'] not in resolved]
                 hero = hero_pos(scr)
