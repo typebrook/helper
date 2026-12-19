@@ -153,3 +153,6 @@ snippets:
 skills:
 	ln -sf `pwd`/$@/* ~/.claude/skills/
 	find `pwd`/skills -type f -perm -u=x -exec ln -sf {} ~/.local/bin/ \;
+
+pulsemixer.cfg:
+	echo -e '[general]\nstep = 10\nstep-big = 1' >>~/.config/$@
