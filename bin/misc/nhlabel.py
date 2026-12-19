@@ -54,17 +54,20 @@ Toggles last until the watcher stops.
 At most 4 labels per room (--max-per-room), picked in the order creatures > terrain > objects,
 one per description; farlook (;) in the game shows the rest. No labels during #terrain.
 
-Sound (opt-in, --sound or --sound-dir): with OPTIONS=vt_sounddata, a game built with USER_SOUNDS
-and TTY_SOUND_ESCCODES sends ESC[1;4;<index>[;<volume>]z for every SOUND=MESG mapping that has
-an index. The code carries only the index, so the file comes from the SOUND= lines of
---sound-rc (default: the @file or path in $NETHACKOPTIONS, else ~/.nethackrc), looked up in
---sound-dir (default: the rc's SOUNDDIR, else the rc's directory). A missing "thud.wav" also
-matches thud.<any ext> or one of thud_1.ogg, thud_2.ogg... picked at random (sound packs often
-ship variations); an index with no SOUND= line plays <index>.<ext> if one exists. Playback is
-mpv, else pw-play, paplay or ffplay (--sound-player), at the code's volume (0-100).
-  nhlabel.py --sound-dir ~/sounds         labels and sound
-  nhlabel.py --sound --no-labels          sound only (vt_tiledata not needed)
-  nhlabel.py --replay raw.log --sound     also list the sound codes in the log and their files
+Sound (opt-in, --sound, or any --sound-* option): nhlabel reads the messages off the screen and
+matches each against the SOUND=MESG lines of --sound-rc (default: the @file or path in
+$NETHACKOPTIONS, else ~/.nethackrc), as a game built with USER_SOUNDS would: the last matching
+line wins, and runs of spaces in a pattern count as one. So it works with any build, a public
+server's included; the game need not support sound. With vt_tiledata, messages are told apart
+from the rest of the screen; without it, the top line counts as messages. A message shown again
+unchanged on a fresh line with nothing else drawn in between (^P, a repeated look) is a redraw
+and stays silent. Files are looked up in --sound-dir (default: the rc's SOUNDDIR, else the rc's
+directory); a missing "thud.wav" also matches thud.<any ext> or one of thud_1.ogg, thud_2.ogg...
+picked at random (sound packs often ship variations). Playback is mpv, else pw-play, paplay or
+ffplay (--sound-player), at the line's volume (0-100).
+  nhlabel.py --sound                      labels and sound
+  nhlabel.py --sound --no-labels          sound only
+  nhlabel.py --replay raw.log --sound     also list the messages in the log and the file each plays
 """
 import argparse, codecs, fnmatch, glob, os, random, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
@@ -172,7 +175,10 @@ class Screen:
         s.msg, s.terrain = '', False                  # recent message text; #terrain view active
         s.typed, s.asking, s.lookups = '', False, []  # names submitted at the "/ ?" prompt
         s.cand = None                                 # name seen when the prompt closed, unconfirmed
-        s.sounds = []                                 # (index, volume or None) from vt_sounddata codes
+        s.msgs = []                                   # (text, other) messages written to the message line
+        s.run, s.run_at = '', None                    # text being written in one go, and where it began
+        s.mpend, s.mpend_row, s.mpend_other, s.mpend_col = '', -1, 0, 0   # message that may wrap on
+        s.other = 0                                   # count of characters drawn outside the message line
         s.buf, s.dec = '', codecs.getincrementaldecoder('utf-8')('replace')
 
     def feed(s, data):
@@ -195,15 +201,45 @@ class Screen:
         s.typed = (s.typed + ch)[-40:]
         if s.typed.endswith(LOOKUP_PROMPT):
             s.asking, s.cand = True, None             # (re)prompted: Escape cleared the line
+        if s._msgwin():
+            if not s.run: s.run_at = (s.r, s.c)
+            s.run += ch
+        else:
+            s._end_run(); s.other += 1
         if s.win == MSG_WIN:
             s.msg = (s.msg + ch)[-40:]
             if s.msg.endswith('Showing known'):      # "#terrain": "Showing known terrain[, traps...] only..."
                 s.terrain = True
         s.c += 1
 
+    def _msgwin(s):
+        # with vt_tiledata the game says which window it draws in (tty adds later messages and
+        # prompts to the top line through the base window, 0); without it, the top line is messages
+        return s.win == MSG_WIN or (s.win in (None, 0) and s.r == 0)
+
+    def _end_run(s):
+        """A run of characters written in one go on the message line is one message (tty moves
+        the cursor between messages that share the line). A run at the start of the next row,
+        with nothing drawn elsewhere in between, continues a long message that wrapped."""
+        text, at = s.run.replace('--More--', '').strip(), s.run_at
+        s.run, s.run_at = '', None
+        if not text: return
+        if s.mpend and at[1] == 0 and at[0] == s.mpend_row + 1 and s.other == s.mpend_other:
+            s.mpend += ' ' + text
+        else:
+            s._flush_msg()
+            s.mpend, s.mpend_other, s.mpend_col = text, s.other, at[1]
+        s.mpend_row = at[0]
+
+    def _flush_msg(s):
+        if s.mpend: s.msgs.append((s.mpend, s.mpend_other, s.mpend_col))
+        s.mpend = ''
+
     def _csi(s, params, fin):
         if params.startswith(('?', '>', '!')):
             return
+        if fin in 'HfABCDGd':
+            s._end_run()
         p = [int(x) if x.isdigit() else 0 for x in params.split(';')] if params else []
         n = p[0] if p and p[0] else 1
         if fin in 'Hf':
@@ -234,17 +270,19 @@ class Screen:
             if p[1] == 0 and len(p) > 2: s.pending = (p[2], p[3] if len(p) > 3 else 0)
             elif p[1] == 1: s.pending = None
             elif p[1] == 2 and len(p) > 2:
+                if p[2] != s.win:
+                    s._end_run()
+                    if p[2] not in (MSG_WIN, 0): s._flush_msg()
                 if s.asking and s.win == 0 and p[2] != 0:   # prompt window left with a name on it
                     s.asking = False
                     m = LOOKUP.search(''.join(s.ch[0]))
                     s.cand = m.group(1) if m and m.group(1) else None
                 s.win = p[2]
             elif p[1] == 3:
+                s._end_run(); s._flush_msg()
                 s.frame += 1
                 if s.cand:                                  # not re-prompted: it was Enter
                     s.lookups.append(s.cand); s.cand = None
-            elif p[1] == 4 and len(p) > 2:                  # vt_sounddata: ESC[1;4;idx[;volume]z
-                s.sounds.append((p[2], p[3] if len(p) > 3 else None))
 
     def _run(s):
         b, i, n = s.buf, 0, len(s.buf)
@@ -280,8 +318,8 @@ class Screen:
                     elif d == 'M': s.r = max(0, s.r - 1)
                 i += 2; continue
             if not s.skip:
-                if c == '\r': s.c = 0
-                elif c == '\n': s.r = min(s.R - 1, s.r + 1)
+                if c == '\r': s._end_run(); s.c = 0
+                elif c == '\n': s._end_run(); s.r = min(s.R - 1, s.r + 1)
                 elif c == '\b': s.c = max(0, s.c - 1)
                 elif c == '\x0e': s.shift = True
                 elif c == '\x0f': s.shift = False
@@ -534,22 +572,35 @@ def default_sound_rc():
 
 
 def read_sound_rc(path):
-    """-> ({index: (filename, pattern)}, SOUNDDIR or None) from the rc's SOUND=MESG lines."""
-    table, sounddir = {}, None
+    """-> ([(compiled pattern, filename, volume)], SOUNDDIR or None) from the rc's SOUND=MESG
+    lines, in file order (the game plays the LAST matching one). Like the game's config reader,
+    runs of spaces in a pattern count as one."""
+    rules, sounddir = [], None
     with open(path, errors='replace') as f:
-        for line in f:
-            m = SOUND_LINE.match(line)
-            if m and m.group(4) is not None and int(m.group(4)) >= 0:
-                table[int(m.group(4))] = (m.group(2), m.group(1))
+        for n, line in enumerate(f, 1):
             m = SOUNDDIR_LINE.match(line)
             if m: sounddir = os.path.expanduser(m.group(1))
-    return table, sounddir
+            m = SOUND_LINE.match(line)
+            if not m: continue
+            try:
+                rx = re.compile(re.sub(r' {2,}', ' ', m.group(1)))
+            except re.error as e:
+                print(f'nhlabel: {path}:{n}: bad SOUND pattern {m.group(1)!r}: {e}', file=sys.stderr)
+                continue
+            rules.append((rx, m.group(2), int(m.group(3))))
+    return rules, sounddir
 
 
-def sound_candidates(sdir, idx, table):
-    """Files that can stand for sound index idx: the rc's file, the same name with another
-    extension, numbered variations name_N.ext, or <idx>.ext when the rc has no such index."""
-    name = table[idx][0] if idx in table else str(idx)
+def match_sound(rules, text):
+    """The rule the game would pick for a message: the last one in the file that matches."""
+    for rule in reversed(rules):
+        if rule[0].search(text): return rule
+    return None
+
+
+def sound_candidates(sdir, name):
+    """Files that can stand for a sound file name: the file itself, the same name with another
+    extension, or numbered variations name_N.ext."""
     path = name if os.path.isabs(name) else os.path.join(sdir, name)
     if os.path.isfile(path): return [path]
     stem = os.path.splitext(path)[0]
@@ -568,51 +619,71 @@ PLAYERS = {   # command for (file, volume 0-100)
 
 
 class SoundPlayer:
-    def __init__(s, sdir, table, player=None, log=lambda m: None):
-        s.dir, s.table, s.log, s.kids = sdir, table, log, []
+    def __init__(s, sdir, rules, player=None, log=lambda m: None):
+        s.dir, s.rules, s.log, s.kids = sdir, rules, log, []
         s.player = player or next((p for p in PLAYERS if shutil.which(p)), None)
         if not s.player:
             sys.exit('nhlabel: no audio player found (mpv, pw-play, paplay or ffplay); see --sound-player')
         if s.player not in PLAYERS and not shutil.which(shlex.split(s.player)[0]):
             sys.exit(f'nhlabel: --sound-player {s.player!r} not found')
 
-    def resolve(s, idx):
-        files = sound_candidates(s.dir, idx, s.table)
-        return random.choice(files) if files else None
+    def play(s, name, vol, what):
+        files = sound_candidates(s.dir, name)
+        if not files:
+            s.log(f'{what}: no file for {name} in {s.dir}'); return
+        s.spawn(random.choice(files), vol, what)
 
-    def play(s, idx, vol):
+    def spawn(s, f, vol, what):
         s.kids = [k for k in s.kids if k.poll() is None]  # reap finished players
-        f = s.resolve(idx)
-        vol = 100 if vol is None else max(0, min(100, vol))
-        if not f:
-            s.log(f'sound {idx}: no file for it in {s.dir}'); return
+        vol = max(0, min(100, vol))
         if s.player in PLAYERS:
             cmd = PLAYERS[s.player](f, vol)
         else:                                          # custom: {file} {volume} placeholders, else append file
             parts = shlex.split(s.player)
             cmd = [x.replace('{file}', f).replace('{volume}', str(vol)) for x in parts]
             if not any('{file}' in x for x in parts): cmd.append(f)
-        s.log(f'sound {idx} vol {vol}: {f}')
+        s.log(f'{what} vol {vol}: {f}')
         try:
             s.kids.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True))
         except OSError as e:
-            s.log(f'sound {idx}: {e}')
+            s.log(f'{what}: {e}')
+
+
+class MessageSounds:
+    """Match each message the game writes against the SOUND=MESG lines, as a game built with
+    USER_SOUNDS would, and play the file. A message that starts a fresh line with nothing drawn
+    outside the message line since the same text was last shown is a redraw (^P, a repeated
+    look), not news, and stays silent."""
+    def __init__(s, player, log):
+        s.pl, s.log, s.last = player, log, None
+
+    def pick(s, text, other, col):
+        """-> (redrawn, rule or None) for one message."""
+        again = s.last == (text, other) and col == 0
+        s.last = (text, other)
+        return again, None if again else match_sound(s.pl.rules, text)
+
+    def feed(s, msgs):
+        for text, other, col in msgs:
+            again, rule = s.pick(text, other, col)
+            if again: s.log(f'message (redrawn, silent): {text!r}')
+            elif not rule: s.log(f'message: {text!r}')
+            else: s.pl.play(rule[1], rule[2], f'message {text!r} -> {rule[1]}')
 
 
 def setup_sound(a, say):
     rc = os.path.expanduser(a.sound_rc or default_sound_rc())
-    table, sounddir = ({}, None)
-    if os.path.exists(rc):
-        table, sounddir = read_sound_rc(rc)
-    elif a.sound_rc:
-        sys.exit(f'nhlabel: --sound-rc {rc} not found')
+    if not os.path.exists(rc):
+        sys.exit(f'nhlabel: sound config {rc} not found')
+    rules, sounddir = read_sound_rc(rc)
+    if not rules:
+        sys.exit(f'nhlabel: no SOUND=MESG lines in {rc}')
     sdir = os.path.expanduser(a.sound_dir or sounddir or os.path.dirname(os.path.abspath(rc)))
     if not os.path.isdir(sdir):
         sys.exit(f'nhlabel: sound directory {sdir} not found')
-    say(f'sound: {len(table)} indexed SOUND= lines in {rc}, files from {sdir}')
-    return SoundPlayer(sdir, table, a.sound_player, say)
-
+    say(f'sound: {len(rules)} SOUND= lines in {rc}, files from {sdir}')
+    return SoundPlayer(sdir, rules, a.sound_player, say)
 
 # ---------------------------------------------------------------- main
 def tmux(*args):
@@ -706,17 +777,17 @@ def main():
     ap.add_argument('--no-default-hide', action='store_true',
                     help=f'do not hide the default categories ({",".join(DEFAULT_HIDDEN)})')
     ap.add_argument('--sound', action='store_true',
-                    help='play the sounds the game sends as vt_sounddata codes (ESC[1;4;idx;vol z)')
+                    help='play the SOUND=MESG files for the messages on screen (any build; no game sound support needed)')
     ap.add_argument('--sound-dir', metavar='DIR',
                     help="sound files directory (implies --sound; default: the rc's SOUNDDIR, else the rc's folder)")
     ap.add_argument('--sound-rc', metavar='FILE',
-                    help='config whose indexed SOUND=MESG lines map index to file (implies --sound; '
+                    help='config with the SOUND=MESG and SOUNDDIR lines (implies --sound; '
                          'default: @file in $NETHACKOPTIONS, else ~/.nethackrc)')
     ap.add_argument('--sound-player', metavar='CMD',
                     help=f'{", ".join(PLAYERS)} (default: the first one installed), or a command line '
                          'with {file} and {volume} (0-100) placeholders')
     ap.add_argument('--no-labels', action='store_true',
-                    help='draw no labels (with --sound: sound only, vt_tiledata not needed)')
+                    help='draw no labels (with --sound: sound only)')
     ap.epilog = 'categories: ' + ', '.join(CATEGORIES) + ', all.  default hidden: ' + ', '.join(DEFAULT_HIDDEN)
     a = ap.parse_args()
     split = lambda v: [x.strip().lower() for x in v.split(',') if x.strip()]
@@ -752,11 +823,15 @@ def main():
         scr.feed(open(a.replay, 'rb').read())
         if not a.no_labels:
             print_items(targets(scr, names, hidden, shown))
-        for idx, vol in scr.sounds if player else ():
-            files = sound_candidates(player.dir, idx, player.table)
-            what = player.table.get(idx, (f'{idx}.*', None))
-            print(f"sound {idx:3}  volume {'-' if vol is None else vol:>3}  "
-                  f"{what[0]}{f' ({what[1]!r})' if what[1] else ''}  ->  {', '.join(files) or 'NO FILE'}")
+        if player:
+            scr._end_run(); scr._flush_msg()
+            ms = MessageSounds(player, lambda m: None)
+            for text, other, col in scr.msgs:
+                again, rule = ms.pick(text, other, col)
+                files = sound_candidates(player.dir, rule[1]) if rule else []
+                to = (f"{rule[1]} vol {rule[2]} -> {', '.join(map(os.path.basename, files)) or 'NO FILE'}"
+                      if rule else '-')
+                print(f"{'(redraw) ' if again else ''}{text!r}  ->  {to}")
         return
 
     w, h, tty = tmux('display', '-p', '-t', a.target, '#{pane_width} #{pane_height} #{pane_tty}').split()
@@ -767,6 +842,7 @@ def main():
     if not a.no_redraw and not a.no_labels:
         tmux('send-keys', '-t', a.target, 'C-r')
 
+    msnd = MessageSounds(player, say) if player else None
     drawn, seen_frame, last_data = set(), 0, time.time()
     resolved, items, last_look = {}, [], 0.0           # farlook cache: (dlvl, row, col, tile) -> name
     over, notice, notice_until = {}, None, 0.0         # runtime toggles from "/ ?" lookups
@@ -779,9 +855,11 @@ def main():
             data = f.read()
             if data:
                 scr.feed(data); last_data = time.time()
-            for idx, vol in scr.sounds:
-                if player: player.play(idx, vol)
-            scr.sounds.clear()
+            if msnd:
+                if not data and scr.mpend and time.time() - last_data > 0.3:
+                    scr._end_run(); scr._flush_msg()   # no more output: the message is complete
+                msnd.feed(scr.msgs)
+            scr.msgs.clear()
             for w in scr.lookups:                        # every "/ ?" lookup flips that name or category
                 w, want = w.strip().lower(), None            # want: None flips, True/False sets
                 if a.prefix_toggle:                          # only "+name" shows, "-name" hides
